@@ -57,10 +57,12 @@ extension SearchEngine {
         }
         let contentRequest = request
         if request.mode != .semantic {
-            let expression = lexicalExpression(query,phrase:request.mode == .exact)
+            let canExpand = request.mode != .exact && !query.contains("\"") && !query.contains("/") && !query.contains(".")
+            let plan = SearchQueryPlan(query)
+            let expression = canExpand ? plan.expression() : lexicalExpression(query,phrase:request.mode == .exact)
             if !expression.isEmpty {
                 let explicitPath = query.contains("/") || SearchPresentation.dependencyDirectories.contains { SearchPresentation.explicitlyRequests($0, query: query) }
-                let nameTerms = lexicalExpression(query, phrase: request.mode == .exact, prefix: request.mode != .exact)
+                let nameTerms = canExpand ? plan.expression(prefix: true) : lexicalExpression(query, phrase: request.mode == .exact, prefix: request.mode != .exact)
                 let nameExpression = !explicitPath ? "name : (" + nameTerms + ")" : nameTerms
                 let names = try database.rows("SELECT \(resultColumns) FROM file_fts JOIN files f ON f.id=file_fts.rowid JOIN sources s ON s.id=f.source_id WHERE file_fts MATCH ? AND \(filters) ORDER BY bm25(file_fts) LIMIT 180",[.text(nameExpression)]+args)
                 for (rank,row) in names.enumerated() {
@@ -86,37 +88,45 @@ extension SearchEngine {
                 }
                 if !request.namesOnly {
                 let (contentFilters, contentArgs) = filter(contentRequest)
+                // Cover all meaningful concepts first, then add a broader partial-match pool.
+                let expressions = canExpand && plan.groups.count > 1 ? [plan.expression(allTerms: true), expression] : [expression]
+                for (channel, candidateExpression) in expressions.enumerated() {
                 let passages = try database.rows("""
                     WITH matched AS MATERIALIZED (
-                        SELECT p.*,bm25(passage_fts) AS relevance
+                        SELECT p.id,p.content_id,bm25(passage_fts) AS relevance
                         FROM passage_fts JOIN passages p ON p.id=passage_fts.rowid
                         WHERE passage_fts MATCH ? AND EXISTS(SELECT 1 FROM \(joins) WHERE f.content_id=p.content_id AND \(contentFilters) AND (s.availability<>'offline' OR s.offline_content=1))
                     ), representatives AS (
                         SELECT *,ROW_NUMBER() OVER(PARTITION BY content_id ORDER BY relevance,id) AS passage_rank FROM matched
                     )
                     SELECT \(resultColumns),p.id AS p_id,p.text AS p_text,p.location AS p_location,p.page AS p_page,p.line AS p_line,p.sheet AS p_sheet,p.cell AS p_cell
-                    FROM representatives p JOIN files f ON f.content_id=p.content_id JOIN sources s ON s.id=f.source_id
-                    WHERE p.passage_rank=1 AND \(contentFilters) AND (s.availability<>'offline' OR s.offline_content=1)
-                    ORDER BY p.relevance,f.id LIMIT 360
-                    """,[.text(expression)]+contentArgs+contentArgs)
+                    FROM representatives ranked JOIN passages p ON p.id=ranked.id JOIN files f ON f.content_id=p.content_id JOIN sources s ON s.id=f.source_id
+                    WHERE ranked.passage_rank=1 AND \(contentFilters) AND (s.availability<>'offline' OR s.offline_content=1)
+                    ORDER BY ranked.relevance,f.id LIMIT 360
+                    """,[.text(candidateExpression)]+contentArgs+contentArgs)
                 for (rank,row) in passages.enumerated() {
-                    if let value = try makeResult(row,includePreview:false) { merge(value,score:1.8/Double(60+rank),kind:"Text match") }
+                    if let value = try makeResult(row,includePreview:false) { merge(value,score:(channel == 0 ? 2.2 : 1.8)/Double(60+rank),kind:"Text match") }
+                }
                 }
                 }
             }
         }
-        if !request.namesOnly && request.mode != .exact && request.mode != .names, let vector = encoder.encode(query) {
+        if !request.namesOnly && (request.mode == .hybrid || request.mode == .semantic), let vector = encoder.encode(query) {
             for (rank,entry) in try semanticCandidates(vector,request:contentRequest).enumerated() {
                 var value = entry.0
                 value.score = entry.1
                 merge(value,score:1.3/Double(60+rank),kind:"Meaning match")
             }
         }
-        return Array(matches.values.sorted {
+        let ordered = Array(matches.values.sorted {
             let leftName = channelScores[$0.fileID]?["Filename match"] != nil
             let rightName = channelScores[$1.fileID]?["Filename match"] != nil
             if leftName != rightName { return leftName }
-            if abs($0.score-$1.score) > 0.0000001 { return $0.score > $1.score }; return $0.fileID < $1.fileID }.prefix(limit))
+            if abs($0.score-$1.score) > 0.0000001 { return $0.score > $1.score }; return $0.fileID < $1.fileID }.prefix(max(limit, 40)))
+        if !request.namesOnly, request.mode != .exact, query.split(separator: " ").count >= 2 {
+            return Array(try rerank(ordered, query: query).prefix(limit))
+        }
+        return Array(ordered.prefix(limit))
     }
 
     public func preview(fileID: Int64, matchingPassageID: Int64? = nil) throws -> [Passage] {

@@ -16,6 +16,35 @@ struct ReaderView: View {
 
             if let result = model.selectedResult {
                 documentHeader(result)
+                VStack(alignment: .leading, spacing: 6) {
+                    TextField("Search this document, then press Return…", text: $model.documentQuery)
+                        .textFieldStyle(.roundedBorder)
+                        .onSubmit { model.searchInsideDocument() }
+                        .onChange(of: model.documentQuery) { _, value in
+                            if value.isEmpty { model.searchInsideDocument() }
+                            else { previewMode = "passages" }
+                        }
+                        .accessibilityLabel("Search within selected document")
+                    Text("Searching only this document").font(.caption2).foregroundStyle(.secondary)
+                    if !model.documentSearchHistory.isEmpty {
+                        HStack {
+                            Button { model.goBackInDocumentSearch() } label: { Label("Back", systemImage: "chevron.left") }
+                                .buttonStyle(.plain).foregroundStyle(Palette.accent)
+                            Text(model.documentSearchHistory.map(\.query).joined(separator: " → "))
+                                .lineLimit(2).help(model.documentSearchHistory.map(\.query).joined(separator: " → "))
+                        }.font(.caption)
+                    }
+                    if let topic = model.documentTopic, !model.documentQuery.isEmpty {
+                        Text("Topic: " + topic).font(.caption).foregroundStyle(.secondary)
+                    }
+                    if let status = model.documentSearchStatus {
+                        Text(status).font(.caption).foregroundStyle(.secondary)
+                    }
+                    if !model.documentQuery.isEmpty {
+                        Button("Show entire document") { model.clearDocumentSearch() }
+                            .font(.caption).buttonStyle(.plain).foregroundStyle(Palette.accent)
+                    }
+                }.padding(.horizontal, 24).padding(.top, 14)
                 Divider().padding(.top, 20)
                 if result.availability == .offline {
                     HStack(alignment: .top, spacing: 8) {
@@ -87,7 +116,7 @@ struct ReaderView: View {
                     if let detail = result.detail {
                         Label(detail, systemImage: "info.circle").font(.system(size: 11)).foregroundStyle(.secondary).lineSpacing(3)
                     }
-                    if model.passages.isEmpty {
+                    if (model.documentMatches ?? model.passages).isEmpty {
                         VStack(alignment: .leading, spacing: 12) {
                             Text("Source details").font(.system(size: 17, design: .serif))
                             Text(emptyPassageMessage(result)).font(.system(size: 12)).foregroundStyle(.secondary).lineSpacing(5)
@@ -99,13 +128,13 @@ struct ReaderView: View {
                         HStack {
                             SectionEyebrow(text: "Source passages")
                             Spacer()
-                            Text("\(model.passages.count.formatted())").font(.system(size: 10, design: .monospaced)).foregroundStyle(.secondary)
+                            Text("\((model.documentMatches ?? model.passages).count.formatted())").font(.system(size: 10, design: .monospaced)).foregroundStyle(.secondary)
                         }
-                        if model.passages.count == 300 {
+                        if (model.documentMatches ?? model.passages).count == 300 {
                             Text("Preview shows up to 300 passages around the match.")
                                 .font(.system(size: 10)).foregroundStyle(.secondary)
                         }
-                        ForEach(model.passages) { passage in
+                        ForEach(model.documentMatches ?? model.passages) { passage in
                             VStack(alignment: .leading, spacing: 10) {
                                 HStack {
                                     Button {
@@ -132,7 +161,7 @@ struct ReaderView: View {
                         }
                     }
 
-                    if !model.relatedResults.isEmpty {
+                    if model.documentQuery.isEmpty, !model.relatedResults.isEmpty {
                         VStack(alignment: .leading, spacing: 14) {
                             Divider()
                             SectionEyebrow(text: "Related documents")

@@ -7,7 +7,8 @@ let package = Package(
     products: [
         .library(name: "FindAnythingCore", targets: ["FindAnythingCore"]),
         .executable(name: "FindYoshiIT", targets: ["FindAnythingApp"]),
-        .executable(name: "FindYoshiBenchmark", targets: ["SearchBenchmark"])
+        .executable(name: "FindYoshiBenchmark", targets: ["SearchBenchmark"]),
+        .executable(name: "FindYoshiEmbeddingBenchmark", targets: ["EmbeddingBenchmark"])
     ],
     targets: [
         .systemLibrary(name: "CSQLite", pkgConfig: "sqlite3"),
@@ -15,6 +16,7 @@ let package = Package(
         .target(name: "FindAnythingCore", dependencies: ["CSQLite", "VectorMath"]),
         .executableTarget(name: "FindAnythingApp", dependencies: ["FindAnythingCore"]),
         .executableTarget(name: "SearchBenchmark", dependencies: ["FindAnythingCore"]),
+        .executableTarget(name: "EmbeddingBenchmark", dependencies: ["FindAnythingCore"]),
         .testTarget(name: "FindAnythingCoreTests", dependencies: ["FindAnythingCore"]),
         .testTarget(name: "FindAnythingAppTests", dependencies: ["FindAnythingApp", "FindAnythingCore"])
     ],

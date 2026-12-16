@@ -27,6 +27,12 @@ cp "$binary_directory/FindYoshiIT" "$staged_app/Contents/MacOS/FindYoshiIT"
 cp "$project_root/scripts/Info.plist" "$staged_app/Contents/Info.plist"
 swift "$project_root/scripts/generate-icon.swift" "$staging_directory"
 cp "$staging_directory/AppIcon.icns" "$staged_app/Contents/Resources/AppIcon.icns"
+model_directory="${FINDYOSHI_MODEL_DIR:-$project_root/build/semantic-model}"
+if [[ -d "$model_directory/BGE.mlmodelc" && -f "$model_directory/manifest.json" && -f "$model_directory/vocab.txt" && -f "$model_directory/LICENSE.txt" ]]; then
+    mkdir -p "$staged_app/Contents/Resources/SemanticModel"
+    cp -R "$model_directory/BGE.mlmodelc" "$staged_app/Contents/Resources/SemanticModel/"
+    cp "$model_directory/manifest.json" "$model_directory/vocab.txt" "$model_directory/LICENSE.txt" "$staged_app/Contents/Resources/SemanticModel/"
+fi
 xattr -dr com.apple.FinderInfo "$staged_app" 2>/dev/null || true
 xattr -dr com.apple.ResourceFork "$staged_app" 2>/dev/null || true
 codesign --force --deep --sign - "$staged_app"

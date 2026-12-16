@@ -71,6 +71,12 @@ struct SearchPane: View {
                         .font(.system(size: 11)).foregroundStyle(.secondary)
                 }.padding(.horizontal, 28).padding(.top, 22).padding(.bottom, 12)
 
+                if !model.query.isEmpty, model.results.count > 1 {
+                    Text("Which document should we explore? Select a result, then ask a follow-up in its document panel.")
+                        .font(.caption).foregroundStyle(.secondary)
+                        .padding(.horizontal, 28).padding(.bottom, 10)
+                }
+
                 if model.results.isEmpty && model.applicationResults.isEmpty {
                     SearchEmptyState()
                 } else {

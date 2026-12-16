@@ -4,6 +4,7 @@ import Darwin
 public actor SearchEngine {
     let database: Database
     let encoder = SemanticEncoder()
+    lazy var retrievalEmbedding = RetrievalEmbedding()
     var activeScans = Set<String>()
     var pendingScanScopes: [String: [String]] = [:]
     var priorityScanScopes: [String: [String]] = [:]

@@ -58,6 +58,27 @@ final class ReaderRefreshTests: XCTestCase {
         XCTAssertTrue(model.passages.isEmpty)
     }
 
+    func testDocumentScopeSurvivesRefreshButClearsOnSelectionChange() async {
+        let preview = fullPreview
+        let model = AppModel(previewLoader: { _ in preview })
+        model.results = [result(), result(2)]
+        model.selectedID = 1
+        await model.loadReader().value
+        model.documentQuery = "When did I work there?"
+        model.documentTopic = "Acme Care"
+        model.documentMatches = [preview[20]]
+        model.selectedPassageID = 21
+        await model.loadReader().value
+        XCTAssertEqual(model.documentTopic, "Acme Care")
+        XCTAssertEqual(model.documentMatches, [preview[20]])
+        XCTAssertEqual(model.selectedPassage?.id, 21)
+        model.selectedID = 2
+        await model.loadReader().value
+        XCTAssertTrue(model.documentQuery.isEmpty)
+        XCTAssertNil(model.documentTopic)
+        XCTAssertNil(model.documentMatches)
+    }
+
     func testCancelledPreviewCannotOverwriteNewSelection() async {
         let preview = fullPreview
         var resolve: CheckedContinuation<[Passage], Error>?

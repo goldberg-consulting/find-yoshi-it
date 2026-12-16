@@ -15,6 +15,12 @@ final class AppModel: ObservableObject {
     @Published var results: [SearchResult] = []
     @Published var selectedID: Int64?
     @Published var passages: [Passage] = []
+    @Published var documentQuery = ""
+    @Published var documentMatches: [Passage]?
+    @Published var documentSearchStatus: String?
+    @Published var documentTopic: String?
+    @Published var documentSearchHistory: [DocumentSearchStep] = []
+    private var documentSearchTask: Task<Void, Never>?
     @Published var relatedResults: [SearchResult] = []
     @Published var selectedPassageID: Int64?
     @Published var showHealth = false
@@ -90,7 +96,7 @@ final class AppModel: ObservableObject {
     var scopedSource: SourceRecord? { sources.first { $0.id == sourceID } }
     var isIndexing: Bool { scanTask != nil || changeScanTask != nil }
     var selectedPassage: Passage? {
-        passages.first { $0.id == selectedPassageID } ?? selectedResult?.passages.first ?? passages.first
+        documentMatches?.first { $0.id == selectedPassageID } ?? passages.first { $0.id == selectedPassageID } ?? selectedResult?.passages.first ?? passages.first
     }
 
     func start() async {
@@ -669,6 +675,66 @@ final class AppModel: ObservableObject {
         }
     }
 
+    func searchInsideDocument() {
+        documentSearchTask?.cancel()
+        let query = documentQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let selected = selectedResult, !query.isEmpty else {
+            documentMatches = nil
+            documentSearchStatus = nil
+            return
+        }
+        let context = DocumentSearchContext(query: query, previousTopic: documentTopic)
+        guard !context.needsClarification else {
+            documentSearchStatus = "Which company or topic do you mean? Search its name first, then ask your follow-up."
+            return
+        }
+        documentSearchStatus = "Searching this document…"
+        documentSearchTask = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
+            guard let self, let reader = self.previewReader else { return }
+            do {
+                let found = try await reader.searchDocument(fileID: selected.fileID, query: query, topic: context.topic)
+                guard !Task.isCancelled, self.selectedResult?.path == selected.path,
+                      self.documentQuery.trimmingCharacters(in: .whitespacesAndNewlines) == query else { return }
+                self.documentTopic = context.nextTopic
+                self.documentMatches = found.passages
+                self.selectedPassageID = found.passages.first?.id
+                self.documentSearchStatus = found.passages.isEmpty ? "No matching passages found." :
+                    (found.partial ? "Partial results; showing source passages and nearby context." :
+                        (found.usedRetrievalModel ? "Source passages and nearby context." : "Word matches and nearby context; semantic model unavailable."))
+                let step = DocumentSearchStep(query: query, topic: self.documentTopic, passages: found.passages, status: self.documentSearchStatus ?? "")
+                if self.documentSearchHistory.last?.query == query { self.documentSearchHistory.removeLast() }
+                self.documentSearchHistory.append(step)
+                if self.documentSearchHistory.count > 12 { self.documentSearchHistory.removeFirst() }
+
+            } catch {
+                guard !Task.isCancelled else { return }
+                self.documentSearchStatus = "This document could not be searched. Try again."
+            }
+        }
+    }
+
+    func goBackInDocumentSearch() {
+        documentSearchTask?.cancel()
+        guard documentSearchHistory.count > 1 else { clearDocumentSearch(); return }
+        documentSearchHistory.removeLast()
+        guard let previous = documentSearchHistory.last else { return }
+        documentQuery = previous.query
+        documentTopic = previous.topic
+        documentMatches = previous.passages
+        documentSearchStatus = previous.status
+        selectedPassageID = previous.passages.first?.id
+    }
+
+    func clearDocumentSearch() {
+        documentSearchTask?.cancel()
+        documentQuery = ""
+        documentTopic = nil
+        documentMatches = nil
+        documentSearchStatus = nil
+        documentSearchHistory = []
+    }
+
     @discardableResult
     func loadReader() -> Task<Void, Never> {
         readerTask?.cancel()
@@ -684,6 +750,12 @@ final class AppModel: ObservableObject {
             // Search refreshes carry only matching snippets. Keep the full preview and
             // reader position until its replacement arrives for the same document.
             if self.readerFileID != result?.fileID || !canShowContent {
+                self.documentSearchTask?.cancel()
+                self.documentQuery = ""
+                self.documentMatches = nil
+                self.documentTopic = nil
+                self.documentSearchHistory = []
+                self.documentSearchStatus = nil
                 self.passages = canShowContent ? (result?.passages ?? []) : []
                 self.relatedResults = []
                 self.selectedPassageID = self.passages.first?.id

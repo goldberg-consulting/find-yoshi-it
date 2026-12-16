@@ -143,3 +143,32 @@ the legacy bucket lookup on a deterministic sample. Its output records numerical
 with an explicit tolerance for tied vectors. This tests lookup accuracy, not whether a passage answers
 a user's question. The hand-authored embedding fixture is a separate relevance check; passing a
 small synthetic set does not establish accuracy on a personal library.
+
+### Local semantic reranking and document questions
+
+The optional [BGE-small-en-v1.5](https://huggingface.co/BAAI/bge-small-en-v1.5) model runs locally through Core ML. It reranks up to 40 search candidates and searches passages inside the selected document. Filename matches retain priority. The existing Apple embedding index remains the candidate source; this is not a full index migration, and reranking cannot recover candidates that were never retrieved.
+
+In the Library, select a document, enter a company or topic in **Search this document**, and press Return. Then replace the query with a follow-up such as **What dates did I work there?** and press Return. The topic stays scoped to that document. A visible search trail and **Back** button restore earlier questions and evidence; **What about Acme?** switches the topic. A reference such as **there** without an established topic prompts for clarification. This is deterministic local context handling, not a general-purpose chat model. Results show verbatim passages with source locations and adjacent context, rather than generated answers. **Show entire document** clears the topic. Switching documents also clears it.
+
+Document search examines up to the first 300 extracted passages, with a three-second inference budget; partial searches are labeled. Global reranking has a one-second inference budget. Model loading and individual predictions can exceed these soft budgets. Queries and document text are not uploaded. Without model assets, global search continues with the existing model and document search falls back to word matches.
+
+Build model assets on macOS with Python 3.11 and Xcode:
+
+```sh
+python3.11 -m venv build/model-env
+build/model-env/bin/pip install -r scripts/requirements-semantic-model.txt
+build/model-env/bin/python scripts/prepare-semantic-model.py
+./scripts/package-app.sh release
+```
+
+The converter downloads a pinned model revision, validates Core ML output against PyTorch, and includes the model's MIT license. Model weights and private evaluation fixtures stay outside Git. `FINDYOSHI_MODEL_DIR` can select another asset directory for packaging or testing. A build without assets uses the fallback described above.
+
+To repeat the synthetic retrieval evaluation:
+
+```sh
+FINDYOSHI_MODEL_DIR="$PWD/build/semantic-model" swift run -c release FindYoshiEmbeddingBenchmark Tests/Fixtures/retrieval-benchmark.json build/retrieval-evaluation.json
+```
+
+The 16-query / 32-passage fixture measured top-1 retrieval at 25% for Apple's sentence embeddings and 87.5% for native BGE (top-5: 75% and 100%). This small synthetic benchmark measures embedding ranking, not end-to-end accuracy across a personal library. Private documents should never be added to the public fixture.
+
+Natural-language lookup removes conversational filler and expands a small explicit set of equivalents (for example CV/résumé and presentation/slides/deck). Content retrieval combines an all-concepts pass with a broader partial-match pass, retaining document diversity before result limits. Quoted queries, paths, filenames with extensions, and Exact mode preserve literal behavior. Default Names mode does not trigger an expensive whole-library vector scan simply because a query is long. Hybrid/Semantic modes still use the existing vector candidate search; replacing that scan with a persistent approximate-nearest-neighbor index is future work.
