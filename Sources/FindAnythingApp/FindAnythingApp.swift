@@ -129,6 +129,7 @@ struct LibraryView: View {
         .onChange(of: model.mode) { _, _ in model.scheduleSearch(immediate: true) }
         .onChange(of: model.sourceID) { _, _ in model.scheduleSearch(immediate: true) }
         .onChange(of: model.fileType) { _, _ in model.scheduleSearch(immediate: true) }
+        .onChange(of: model.searchCategory) { _, _ in model.scheduleSearch(immediate: true) }
         .onChange(of: model.dateFilter) { _, _ in model.scheduleSearch(immediate: true) }
         .onChange(of: model.selectedID) { _, _ in model.loadReader() }
         .sheet(item: $model.settingsSource) { source in SourceSettingsView(source: source) }

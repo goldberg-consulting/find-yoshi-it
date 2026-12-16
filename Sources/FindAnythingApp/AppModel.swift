@@ -73,9 +73,12 @@ final class AppModel: ObservableObject {
     private var reconciliationTask: Task<Void, Never>?
     private var searchRevision = 0
     private var searchContext: [String]?
+    private var handoffPath: String?
+    @Published var searchCategory: FileSearchCategory = .all
     private var didStart = false
     private var verificationSources = Set<String>()
     private var lastProgressRefresh = Date.distantPast
+    private var lastStatisticsRefresh = Date.distantPast
     private var lastProgressSearch = Date.distantPast
     private var dataDirectory: URL?
     private var watcher: SourceWatcher?
@@ -173,7 +176,9 @@ final class AppModel: ObservableObject {
                     self.applicationCatalogRevision += 1
                     self.scheduleApplicationSearch()
                     for source in self.sources where source.availability != .paused && source.availability != .offline {
-                        self.enqueueScan(source.id)
+                        if source.kind == .network || self.watcher?.isTracking(source.id) != true || (source.lastScan.map({ Date().timeIntervalSince($0) >= 24 * 60 * 60 }) ?? true) {
+                            self.enqueueScan(source.id)
+                        }
                     }
                 }
             }
@@ -184,10 +189,25 @@ final class AppModel: ObservableObject {
         guard let engine else { return }
         do {
             if checkAvailability { try await engine.refreshAvailability() }
-            let updated = try await engine.sources()
+            let recount = !ready || checkAvailability || Date().timeIntervalSince(lastStatisticsRefresh) >= 30
+            var updated = try await engine.sources(includeCounts: recount)
+            if !recount {
+                let previous = Dictionary(uniqueKeysWithValues: sources.map { ($0.id, $0) })
+                for index in updated.indices {
+                    guard let old = previous[updated[index].id] else { continue }
+                    updated[index].fileCount = old.fileCount
+                    updated[index].indexedCount = old.indexedCount
+                    updated[index].pendingCount = old.pendingCount
+                    updated[index].failedCount = old.failedCount
+                    updated[index].unsupportedCount = old.unsupportedCount
+                }
+            }
             let evidenceChanged = sources.map { "\($0.id)|\($0.availability)|\($0.allowsOfflineContent)|\($0.name)" } != updated.map { "\($0.id)|\($0.availability)|\($0.allowsOfflineContent)|\($0.name)" }
             sources = updated
-            statistics = try await engine.statistics()
+            if recount {
+                statistics = try await engine.statistics()
+                lastStatisticsRefresh = Date()
+            }
             watcher?.configure(sources: updated, indexDirectory: dataDirectory)
             if evidenceChanged && ready { scheduleSearch(immediate: true) }
         } catch { errorMessage = error.localizedDescription }
@@ -314,7 +334,7 @@ final class AppModel: ObservableObject {
     private func enqueueChangedSource(_ id: String) {
         if !pendingChanges.contains(id) { pendingChanges.append(id) }
         guard changeScanTask == nil else { return }
-        changeScanTask = Task { [weak self] in
+        changeScanTask = Task(priority: .utility) { [weak self] in
             guard let self, let engine = self.engine, let journal = self.changeJournal else { return }
             defer {
                 self.activeChangeSourceID = nil
@@ -359,7 +379,7 @@ final class AppModel: ObservableObject {
         if changesOnly { queuedSources.insert(id, at: 0) }
         else { queuedSources.append(id) }
         guard scanTask == nil else { return }
-        scanTask = Task { [weak self] in
+        scanTask = Task(priority: .utility) { [weak self] in
             guard let self, let engine = self.engine else { return }
             while !self.queuedSources.isEmpty && !Task.isCancelled {
                 let next = self.queuedSources.removeFirst()
@@ -409,7 +429,7 @@ final class AppModel: ObservableObject {
     private func receive(_ update: IndexProgress) async {
         if let activeChangeSourceID, activeChangeSourceID != update.sourceID { return }
         progress = update
-        if Date().timeIntervalSince(lastProgressRefresh) >= 1 {
+        if Date().timeIntervalSince(lastProgressRefresh) >= 30 {
             lastProgressRefresh = Date()
             await refresh()
         }
@@ -498,9 +518,42 @@ final class AppModel: ObservableObject {
         }
     }
 
+    func adoptQuickSearch(query: String, category: QuickSearchCategory, documents: [SearchResult], applications: [ApplicationRecord], selected: QuickSearchItem?) {
+        self.query = query
+        mode = .names
+        sourceID = nil
+        fileType = category == .applications ? "app" : ""
+        dateFilter = "any"
+        searchCategory = category.fileCategory
+        showHealth = false
+        results = documents
+        applicationResults = applications
+        if case .document(let document) = selected {
+            selectedID = document.id
+            handoffPath = document.path
+        } else {
+            selectedID = documents.first?.id
+            handoffPath = documents.first?.path
+        }
+        searchContext = [query, mode.rawValue, sourceID ?? "", fileType, dateFilter, String(describing: searchCategory)]
+        loadReader()
+        scheduleSearch(immediate: true)
+    }
+
+    private func retainHandoffSelection(in values: [SearchResult]) {
+        if let handoffPath, let match = values.first(where: { $0.path == handoffPath }) {
+            if let selectedResult, selectedResult.path != handoffPath {
+                self.handoffPath = nil
+                return
+            }
+            selectedID = match.id
+        }
+    }
+
     func scheduleSearch(immediate: Bool = false, background: Bool = false) {
         if background && isSearching { return }
-        let context = [query, mode.rawValue, sourceID ?? "", fileType, dateFilter]
+        let context = [query, mode.rawValue, sourceID ?? "", fileType, dateFilter, String(describing: searchCategory)]
+        if searchContext != nil, searchContext?.first != query { handoffPath = nil }
         let keepCurrentCards = searchContext == context && !results.isEmpty
         searchContext = context
         searchStatus = nil
@@ -523,12 +576,13 @@ final class AppModel: ObservableObject {
             default: after = nil
             }
             do {
-                let request = SearchRequest(query: self.query, mode: self.mode, sourceID: self.sourceID, fileExtension: self.fileType.isEmpty ? nil : self.fileType, modifiedAfter: after)
+                let request = SearchRequest(query: self.query, mode: self.mode, sourceID: self.sourceID, fileExtension: self.fileType.isEmpty ? nil : self.fileType, modifiedAfter: after, category: self.searchCategory)
                 let found = self.fileType == "app" ? [] : try await self.searchFiles(request, onUpdate: { [weak self] partial in
                     guard let self, !Task.isCancelled, revision == self.searchRevision else { return }
                     // A refresh must not replace hydrated cards with filename-only batches.
                     guard !keepCurrentCards else { return }
                     self.results = partial
+                    self.retainHandoffSelection(in: partial)
                     if !partial.contains(where: { $0.id == self.selectedID }) { self.selectedID = partial.first?.id }
                 })
                 guard !Task.isCancelled, revision == self.searchRevision else { return }
@@ -536,6 +590,8 @@ final class AppModel: ObservableObject {
                 let ranked = (try? await self.searchHistory?.rank(found, query: request.query)) ?? found
                 guard !Task.isCancelled, revision == self.searchRevision else { return }
                 self.results = ranked
+                self.retainHandoffSelection(in: ranked)
+                self.handoffPath = nil
                 if !found.contains(where: { $0.id == self.selectedID }) { self.selectedID = found.first?.id }
                 if self.selectedID == previousSelection { self.loadReader() }
                 self.isSearching = false
@@ -554,7 +610,7 @@ final class AppModel: ObservableObject {
         applicationSearchTask?.cancel()
         let query = query
         let scope = scopedSource?.path
-        let includeApps = (fileType.isEmpty || fileType == "app") && dateFilter == "any"
+        let includeApps = (fileType.isEmpty || fileType == "app") && dateFilter == "any" && searchCategory == .all
         applicationSearchTask = Task { [weak self] in
             await Task.yield()
             guard let self, !Task.isCancelled else { return }

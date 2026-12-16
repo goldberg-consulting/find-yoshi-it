@@ -47,7 +47,7 @@ final class SourceWatcher {
                     // A fixed deadline prevents continuous writes from starving indexing.
                     guard self.pending[target.key] == nil else { return }
                     self.pending[target.key] = Task { [weak self] in
-                        do { try await Task.sleep(for: .seconds(2)) } catch { return }
+                        do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
                         guard let self else { return }
                         self.pending[target.key] = nil
                         self.onChange(target.key)
@@ -56,6 +56,8 @@ final class SourceWatcher {
             }
         }
     }
+
+    func isTracking(_ key: String) -> Bool { signatures[key] != nil }
 
     func forget(_ key: String) async throws {
         pending.removeValue(forKey: key)?.cancel()
@@ -117,7 +119,7 @@ private final class WatcherWorker: @unchecked Sendable {
                     worker.receive((0..<count).map { (String(cString: paths[$0]), flags[$0], ids[$0]) })
                 }
                 let flags = FSEventStreamCreateFlags(kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagWatchRoot)
-                guard let created = FSEventStreamCreate(nil, callback, &context, [watched.path] as CFArray, checkpoint, 1, flags) else {
+                guard let created = FSEventStreamCreate(nil, callback, &context, [watched.path] as CFArray, checkpoint, 0.25, flags) else {
                     throw NSError(domain: "File watching", code: 1, userInfo: [NSLocalizedDescriptionKey: "Could not create change tracking for \(target.path). Periodic reconciliation remains active."])
                 }
                 stream = created

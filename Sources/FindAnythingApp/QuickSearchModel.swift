@@ -169,6 +169,11 @@ final class QuickSearchModel: ObservableObject {
         restoreSelection()
     }
 
+    func transferToLibrary() {
+        library.adoptQuickSearch(query: query, category: category, documents: documents,
+                                 applications: applications, selected: items.first { $0.id == selectedID })
+    }
+
     func moveSelection(_ offset: Int) {
         let results = items
         guard !results.isEmpty else { return }

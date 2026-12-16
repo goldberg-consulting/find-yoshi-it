@@ -29,14 +29,14 @@ public actor SearchEngine {
         try rawSource(id).string("availability") == "online"
     }
 
-    public func sources() throws -> [SourceRecord] {
-        let counts = try database.rows("""
+    public func sources(includeCounts: Bool = true) throws -> [SourceRecord] {
+        let counts: [SQLRow] = includeCounts ? try database.rows("""
             SELECT source_id, COUNT(*) AS files,
                 SUM(CASE WHEN status IN ('indexed','partial','needsOCR') THEN 1 ELSE 0 END) AS indexed,
                 SUM(CASE WHEN status IN ('queued','needsOCR') THEN 1 ELSE 0 END) AS pending,
                 SUM(CASE WHEN status IN ('failed','locked','denied','partial') THEN 1 ELSE 0 END) AS failed,
                 SUM(CASE WHEN status='unsupported' THEN 1 ELSE 0 END) AS unsupported FROM files GROUP BY source_id
-            """)
+            """) : []
         let byID = Dictionary(uniqueKeysWithValues:counts.map { ($0.string("source_id"),$0) })
         return try database.rows("SELECT * FROM sources ORDER BY name COLLATE NOCASE").map { row in
             let counts = byID[row.string("id")]

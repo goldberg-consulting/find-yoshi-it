@@ -290,10 +290,14 @@ extension SearchEngine {
         var count = 0
         while true {
             try checkScan(sourceID)
+            // Use an equality constraint so SQLite can seek directly to one
+            // document instead of walking the entire passage table for every file.
+            let contentFilter = contentID == nil ? "" : "p.content_id=? AND "
+            let contentArgs: [SQLValue] = contentID.map { [.integer($0)] } ?? []
             let batch = try database.rows("""
-                SELECT p.id,p.text FROM passages p WHERE p.id>? AND (? IS NULL OR p.content_id=?) AND EXISTS(SELECT 1 FROM files f WHERE f.content_id=p.content_id AND f.source_id=? AND f.status<>'denied')
+                SELECT p.id,p.text FROM passages p WHERE \(contentFilter)p.id>? AND EXISTS(SELECT 1 FROM files f WHERE f.content_id=p.content_id AND f.source_id=? AND f.status<>'denied')
                 AND NOT EXISTS(SELECT 1 FROM vectors v WHERE v.passage_id=p.id AND v.model=?) ORDER BY p.id LIMIT 32
-                """,[.integer(cursor), contentID.map(SQLValue.integer) ?? .null, contentID.map(SQLValue.integer) ?? .null, .text(sourceID),.text(encoder.modelID)])
+                """,contentArgs + [.integer(cursor), .text(sourceID),.text(encoder.modelID)])
             guard !batch.isEmpty else { break }
             let inputs = batch.map { EmbeddingInput(id: $0.int("id"), text: $0.string("text")) }
             let encoded = try await EmbeddingWorkers.shared.encode(inputs)
@@ -315,6 +319,7 @@ extension SearchEngine {
                 }
             }
             cursor = batch.last!.int("id")
+            try await Task.sleep(for: .milliseconds(25))
             await progress(IndexProgress(sourceID:sourceID,phase:"Indexing meaning · \(count) passages",discovered:discovered,processed:processed))
         }
     }

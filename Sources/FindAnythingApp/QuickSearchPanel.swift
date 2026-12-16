@@ -17,8 +17,10 @@ final class QuickSearchController: NSObject, NSWindowDelegate {
         super.init()
         state.dismiss = { [weak self] in self?.hide() }
         state.openLibrary = { [weak self] in
-            self?.hide()
-            self?.showLibrary?()
+            guard let self else { return }
+            self.state.transferToLibrary()
+            self.hide()
+            self.showLibrary?()
         }
         NotificationCenter.default.addObserver(
             self, selector: #selector(applicationDidBecomeActive),
@@ -43,8 +45,8 @@ final class QuickSearchController: NSObject, NSWindowDelegate {
         state.beginSession()
         pendingFocusRequest = UUID()
         searchField?.stringValue = state.query
-        window.orderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        // A nonactivating panel takes keyboard focus without activating another
+        // library window, which could immediately steal the field editor back.
         window.makeKeyAndOrderFront(nil)
         focusSearchFieldWhenReady()
     }
@@ -78,12 +80,17 @@ final class QuickSearchController: NSObject, NSWindowDelegate {
 
     private func focusSearchFieldWhenReady() {
         guard let request = pendingFocusRequest else { return }
+        if let panel, panel.isKeyWindow, let field = searchField, field.window === panel,
+           panel.makeFirstResponder(field) {
+            pendingFocusRequest = nil
+            return
+        }
         focusTask?.cancel()
         focusTask = Task { @MainActor [weak self] in
             // Wait until AppKit has finished attaching the native field and activating its window.
             await Task.yield()
             guard !Task.isCancelled, let self, self.pendingFocusRequest == request,
-                  let panel = self.panel, panel.isVisible, panel.isKeyWindow, NSApp.isActive,
+                  let panel = self.panel, panel.isVisible, panel.isKeyWindow,
                   let field = self.searchField, field.window === panel else { return }
             guard panel.makeFirstResponder(field) else { return }
             // Consume only a successful request. Attachment and activation callbacks retry failures.
@@ -96,7 +103,7 @@ final class QuickSearchController: NSObject, NSWindowDelegate {
         if let panel { return panel }
         let window = QuickSearchWindow(
             contentRect: NSRect(x: 0, y: 0, width: 720, height: 510),
-            styleMask: [.borderless, .fullSizeContentView],
+            styleMask: [.borderless, .fullSizeContentView, .nonactivatingPanel],
             backing: .buffered, defer: false
         )
         window.openSelected = { [weak self] in self?.state.openSelection() }
@@ -156,5 +163,6 @@ final class QuickSearchWindow: NSPanel {
     }
 
     override var canBecomeKey: Bool { true }
+    // If the app is subsequently activated, restore this panel rather than the library.
     override var canBecomeMain: Bool { true }
 }

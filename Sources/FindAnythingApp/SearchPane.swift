@@ -51,6 +51,11 @@ struct SearchPane: View {
             }
             VStack(alignment: .leading, spacing: 10) {
                 modePicker
+                Picker("Category", selection: $model.searchCategory) {
+                    Text("All files").tag(FileSearchCategory.all)
+                    Text("Documents").tag(FileSearchCategory.documents)
+                    Text("Other files").tag(FileSearchCategory.other)
+                }.controlSize(.small).frame(width: 200)
                 filterPickers
             }.padding(.horizontal, 28).padding(.top, 14).padding(.bottom, 24)
 
@@ -69,6 +74,7 @@ struct SearchPane: View {
                 if model.results.isEmpty && model.applicationResults.isEmpty {
                     SearchEmptyState()
                 } else {
+                    ScrollViewReader { proxy in
                     ScrollView {
                         LazyVStack(spacing: 10) {
                             if !model.applicationResults.isEmpty {
@@ -84,6 +90,17 @@ struct SearchPane: View {
                                 ResultGroupCard(group: group)
                             }
                         }.padding(.horizontal, 20).padding(.bottom, 24)
+                    }
+                    .onChange(of: model.selectedID) { _, _ in
+                        if let result = model.selectedResult {
+                            proxy.scrollTo(result.filename.precomposedStringWithCanonicalMapping.lowercased(), anchor: .top)
+                        }
+                    }
+                    .onAppear {
+                        if let result = model.selectedResult {
+                            proxy.scrollTo(result.filename.precomposedStringWithCanonicalMapping.lowercased(), anchor: .top)
+                        }
+                    }
                     }
                 }
             }
@@ -193,6 +210,12 @@ private struct ResultGroupCard: View {
                 }
             }
         }
+        .onAppear { revealSelectedVersion() }
+        .onChange(of: model.selectedID) { _, _ in revealSelectedVersion() }
+    }
+
+    private func revealSelectedVersion() {
+        if group.results.dropFirst().contains(where: { $0.id == model.selectedID }) { expanded = true }
     }
 }
 
