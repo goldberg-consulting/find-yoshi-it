@@ -53,6 +53,12 @@ extension SearchEngine {
                 let exclusions = try source(sourceID).exclusions
                 do {
                     let entries = try await fileIO { try LocalFiles.list(folder) }
+                    if !LocalFiles.excluded(relative, patterns: exclusions) {
+                        try database.execute("""
+                            INSERT INTO folders(source_id,relative_path,name,generation) VALUES(?,?,?,?)
+                            ON CONFLICT(source_id,relative_path) DO UPDATE SET generation=excluded.generation,name=excluded.name
+                            """, [.text(sourceID), .text(relative), .text(folder.lastPathComponent), .text(generation)])
+                    }
                     for start in stride(from:0,to:entries.count,by:200) {
                         try checkScan(sourceID)
                         try database.transaction {
@@ -99,6 +105,7 @@ extension SearchEngine {
                 guard let _ = try probe(try rawSource(sourceID)) else { throw DatabaseError(message:"Source disconnected during reconciliation. Nothing was deleted.") }
                 try database.transaction {
                     for scope in scopes {
+                        try database.execute("DELETE FROM folders WHERE source_id=? AND generation<>? AND (?='' OR relative_path=? OR substr(relative_path,1,length(?))=?)", [.text(sourceID), .text(generation), .text(scope), .text(scope), .text(scope + "/"), .text(scope + "/")])
                         try database.execute("DELETE FROM files WHERE source_id=? AND generation<>? AND (?='' OR relative_path=? OR substr(relative_path,1,length(?))=?)", [.text(sourceID), .text(generation), .text(scope), .text(scope), .text(scope + "/"), .text(scope + "/")])
                     }
                     try cleanOrphans()
@@ -335,6 +342,7 @@ extension SearchEngine {
 
     private func revokeScope(_ sourceID: String, relative: String) throws {
         try database.transaction {
+            try database.execute("DELETE FROM folders WHERE source_id=? AND (relative_path=? OR substr(relative_path,1,length(?))=?)", [.text(sourceID), .text(relative), .text(relative+"/"), .text(relative+"/")])
             try database.execute("UPDATE files SET content_id=NULL,fingerprint=NULL,status='denied',detail='Access revoked; cached content removed.' WHERE source_id=? AND substr(relative_path,1,length(?))=?",[.text(sourceID),.text(relative+"/"),.text(relative+"/")])
             try database.execute("DELETE FROM jobs WHERE file_id IN (SELECT id FROM files WHERE source_id=? AND status='denied')",[.text(sourceID)])
             try cleanOrphans()

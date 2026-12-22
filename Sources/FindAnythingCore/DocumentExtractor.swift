@@ -264,9 +264,43 @@ private extension DocumentExtractor {
         request.usesLanguageCorrection = true
         request.automaticallyDetectsLanguage = true
         request.preferBackgroundProcessing = true
-        try VNImageRequestHandler(cgImage: image, options: [:]).perform([request])
+        do {
+            try VNImageRequestHandler(cgImage: image, options: [:]).perform([request])
+        } catch {
+            try Task.checkCancellation()
+            // On hosts without Vision acceleration, keep recognition local and off disk.
+            if let text = try fallbackOCR(image) { return text }
+            throw error
+        }
         try Task.checkCancellation()
         return (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }.joined(separator: "\n")
+    }
+
+    private func fallbackOCR(_ image: CGImage) throws -> String? {
+        guard let binary = ["/opt/homebrew/bin/tesseract", "/usr/local/bin/tesseract"]
+            .first(where: FileManager.default.isExecutableFile(atPath:)) else { return nil }
+        let png = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(png, "public.png" as CFString, 1, nil) else { return nil }
+        CGImageDestinationAddImage(destination, image, nil)
+        guard CGImageDestinationFinalize(destination) else { return nil }
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: binary)
+        task.arguments = ["stdin", "stdout"]
+        let input = Pipe(), output = Pipe()
+        task.standardInput = input
+        task.standardOutput = output
+        task.standardError = FileHandle.nullDevice
+        try task.run()
+        let timeout = DispatchWorkItem { if task.isRunning { task.terminate() } }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 45, execute: timeout)
+        defer { timeout.cancel() }
+        try input.fileHandleForWriting.write(contentsOf: png as Data)
+        try input.fileHandleForWriting.close()
+        let data = output.fileHandleForReading.readDataToEndOfFile()
+        task.waitUntilExit()
+        try Task.checkCancellation()
+        guard task.terminationStatus == 0 else { return nil }
+        return String(data: data, encoding: .utf8)
     }
 
     func renderPDFPage(_ page: PDFPage) -> CGImage? {

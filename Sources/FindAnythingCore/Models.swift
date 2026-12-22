@@ -53,6 +53,7 @@ public struct ExtractionResult: Sendable {
 }
 
 public struct SearchRequest: Sendable {
+    public var folderPath: String?
     public var namesOnly = false
     public var query: String
     public var mode: SearchMode
@@ -82,6 +83,7 @@ public struct SearchResult: Identifiable, Sendable, Equatable {
     public var detail: String?
     public var passages: [Passage]
     public var score: Double
+    public var isFolder = false
     public var nameMatched: Bool = false
     public var matchKind: String
     public var isStale: Bool

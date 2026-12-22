@@ -8,6 +8,26 @@ struct FileSearchPipeline {
     let names: Lookup
     let content: Lookup
     let metadata: Lookup
+    var folders: Lookup = { _ in [] }
+
+    private func rank(_ matches: [String: SearchResult], request: SearchRequest) -> [SearchResult] {
+        var candidates = matches
+        if request.includesFolders {
+            let files = matches.values.filter { !$0.isFolder && !SearchPresentation.isDependencyPath($0.path) }
+            let parents = Dictionary(grouping: files) { ($0.path as NSString).deletingLastPathComponent }
+            for (path, children) in parents where children.count >= 3 && path != request.folderPath && path != "/" {
+                guard let first = children.first, matches[path]?.isFolder != false else { continue }
+                candidates[path] = .folder(path: path, sourceID: first.sourceID, sourceName: first.sourceName,
+                                           availability: first.availability, named: matches[path] != nil, count: children.count)
+            }
+        }
+        return Array(candidates.values.sorted {
+            let a = $0.searchTier(request.query), b = $1.searchTier(request.query)
+            if a != b { return a < b }
+            if $0.score != $1.score { return $0.score > $1.score }
+            return $0.path < $1.path
+        }.prefix(request.limit))
+    }
 
     func search(_ request: SearchRequest, onUpdate: (([SearchResult]) -> Void)? = nil) async throws -> [SearchResult] {
         return try await withThrowingTaskGroup(of: ([SearchResult], Bool).self) { group in
@@ -15,6 +35,9 @@ struct FileSearchPipeline {
                 var fast = request
                 fast.namesOnly = true
                 let fastRequest = fast
+                if request.includesFolders {
+                    group.addTask { ((try? await folders(request)) ?? [], false) }
+                }
                 group.addTask { ((try? await names(fastRequest)) ?? [], false) }
                 group.addTask { ((try? await metadata(request)) ?? [], false) }
             }
@@ -37,13 +60,7 @@ struct FileSearchPipeline {
                         combined[item.path] = best
                     } else { combined[item.path] = item }
                 }
-                ranked = Array(combined.values.sorted {
-                    let a = SearchPresentation.isDocument(extension: $0.fileExtension), b = SearchPresentation.isDocument(extension: $1.fileExtension)
-                    if a != b { return a }
-                    if $0.nameMatched != $1.nameMatched { return $0.nameMatched }
-                    if $0.score != $1.score { return $0.score > $1.score }
-                    return $0.path < $1.path
-                }.prefix(request.limit))
+                ranked = rank(combined, request: request)
                 onUpdate?(ranked)
             }
             // Drain independent channels before reporting incomplete content results.

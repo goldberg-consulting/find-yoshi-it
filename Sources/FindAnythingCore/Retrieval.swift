@@ -198,6 +198,10 @@ extension SearchEngine {
             clauses.append("(substr(replace(s.path || '/' || f.relative_path,'//','/'),1,length(?))<>? OR lower(f.name)=?)")
             arguments += [.text(prefix), .text(prefix), .text(exactFilename)]
         }
+        if let prefix = request.folderPrefix {
+            clauses.append("substr(rtrim(s.path,'/') || '/' || f.relative_path,1,length(?))=?")
+            arguments += [.text(prefix), .text(prefix)]
+        }
         if let ids = request.candidateFileIDs {
             clauses.append(ids.isEmpty ? "0" : "f.id IN (" + ids.map { _ in "?" }.joined(separator: ",") + ")")
             arguments += ids.map(SQLValue.integer)

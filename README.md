@@ -48,7 +48,13 @@ Because sometimes you don’t want to read `final_FINAL_v6_actually_final.pdf`. 
 - **Command–3:** other files
 - **Command–0:** everything
 
-Applications appear first, common documents second, and other files last. Within a file category, filename matches precede content-only matches. Successful opens influence future ranking locally. Application discovery covers standard application folders, running apps, and exact-name macOS registration lookup.
+In **All**, exact application names come first. Search for `Atlas` and the `Atlas` folder and `Atlas Archive` appear ahead of `Atlas.pdf`. A folder with at least three distinct direct file matches also appears above text-only hits. Counts reflect the matches retrieved for the current search.
+
+Select a folder and press **Return** to open it in Finder, **Command–Return** to reveal it in its parent, or **Tab** to start a new search inside it. Click the folder filter to clear it. The library also offers **Search inside folder**.
+
+Successful opens influence future ranking locally. Application discovery covers standard application folders, running apps, and exact-name macOS registration lookup.
+
+If macOS Vision fails, Find Yoshi IT can use a locally installed Homebrew Tesseract for OCR. If macOS provides no event history, the app watches the source root and reconciles subfolders periodically.
 
 Dependency folders such as `.venv` and `node_modules` are hidden from ordinary results. Explicit directory queries or exact filenames can reveal them. Custom source exclusions still prevent indexing.
 

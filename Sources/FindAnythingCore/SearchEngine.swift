@@ -82,6 +82,12 @@ public actor SearchEngine {
         let previous = try self.source(source.id)
         try database.execute("UPDATE sources SET name=?,exclusions=?,offline_content=?,ocr=? WHERE id=?",[.text(source.name),.text(encodeExclusions(source.exclusions)),.integer(source.allowsOfflineContent ? 1:0),.integer(source.ocrEnabled ? 1:0),.text(source.id)])
         if previous.exclusions != source.exclusions {
+            for row in try database.rows("SELECT relative_path FROM folders WHERE source_id=?", [.text(source.id)]) {
+                let path = row.string("relative_path")
+                if LocalFiles.excluded(path, patterns: source.exclusions) {
+                    try database.execute("DELETE FROM folders WHERE source_id=? AND relative_path=?", [.text(source.id), .text(path)])
+                }
+            }
             var cursor: Int64 = 0
             while true {
                 let batch = try database.rows("SELECT id,relative_path FROM files WHERE source_id=? AND id>? ORDER BY id LIMIT 500",[.text(source.id),.integer(cursor)])
@@ -204,6 +210,7 @@ public actor SearchEngine {
 
     func revokeSource(_ id: String) throws {
         try database.transaction {
+            try database.execute("DELETE FROM folders WHERE source_id=?", [.text(id)])
             try database.execute("UPDATE files SET content_id=NULL,fingerprint=NULL,status='denied',detail='Access revoked; cached content removed.' WHERE source_id=?",[.text(id)])
             try database.execute("DELETE FROM jobs WHERE file_id IN (SELECT id FROM files WHERE source_id=?)",[.text(id)])
             try database.execute("UPDATE sources SET last_error='Access denied. Cached content has been removed.' WHERE id=?",[.text(id)])

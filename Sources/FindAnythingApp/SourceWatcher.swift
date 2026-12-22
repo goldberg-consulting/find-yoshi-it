@@ -18,7 +18,7 @@ final class SourceWatcher {
         self.onError = onError
     }
 
-    static let applicationPrefix = "applications:"
+    nonisolated static let applicationPrefix = "applications:"
 
     func configure(sources: [SourceRecord], indexDirectory: URL?) {
         var targets = sources.filter { $0.kind != .network && $0.availability != .offline && $0.availability != .paused }
@@ -57,7 +57,7 @@ final class SourceWatcher {
         }
     }
 
-    func isTracking(_ key: String) -> Bool { signatures[key] != nil }
+    func isTracking(_ key: String) -> Bool { signatures[key] != nil && FSEventsGetCurrentEventId() != 0 }
 
     func forget(_ key: String) async throws {
         pending.removeValue(forKey: key)?.cancel()
@@ -92,6 +92,7 @@ private final class WatcherWorker: @unchecked Sendable {
     // Serial teardown/start also prevents an old stream writing into a replacement stream's checkpoint.
     private static let eventQueue = DispatchQueue(label: "local.findanything.persistent-events", qos: .utility)
     private let queue = WatcherWorker.eventQueue
+    private var directoryWatch: DispatchSourceFileSystemObject?
     private var stream: FSEventStreamRef?
     private var target: WatchTarget?
     private var journal: ChangeJournal?
@@ -108,7 +109,29 @@ private final class WatcherWorker: @unchecked Sendable {
                 let values = try? root.resourceValues(forKeys: [.volumeUUIDStringKey])
                 let attributes = try? FileManager.default.attributesOfItem(atPath: target.path)
                 let identity = target.path + "|" + (values?.volumeUUIDString ?? "missing") + "|" + String(describing: attributes?[.systemFileNumber]) + "|" + target.exclusions.joined(separator: "|")
-                checkpoint = try journal.prepare(key: target.key, identity: identity, current: FSEventsGetCurrentEventId())
+                let current = FSEventsGetCurrentEventId()
+                if current == 0 {
+                    // Without a replay cursor, reconcile on each restart and observe root changes.
+                    guard !target.key.hasPrefix(SourceWatcher.applicationPrefix) else { return }
+                    let fd = open(target.path, O_EVTONLY)
+                    guard fd >= 0 else { throw POSIXError(.EACCES) }
+                    let watch = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd,
+                        eventMask: [.write, .delete, .rename, .attrib], queue: queue)
+                    directoryWatch = watch
+                    watch.setCancelHandler { close(fd) }
+                    watch.setEventHandler { [weak self] in
+                        guard let self, self.directoryWatch != nil else { return }
+                        do {
+                            try journal.capture(key: target.key, scopes: [""], checkpoint: 0)
+                            notify(nil)
+                        } catch { self.stopStream(); notify(error.localizedDescription) }
+                    }
+                    watch.activate()
+                    checkpoint = try journal.prepare(key: target.key, identity: identity + "|no-replay|" + UUID().uuidString, current: 0)
+                    notify(nil)
+                    return
+                }
+                checkpoint = try journal.prepare(key: target.key, identity: identity, current: current)
                 var watched = root
                 while !FileManager.default.fileExists(atPath: watched.path), watched.path != "/" { watched.deleteLastPathComponent() }
                 var context = FSEventStreamContext(version: 0, info: Unmanaged.passUnretained(self).toOpaque(), retain: nil, release: nil, copyDescription: nil)
@@ -165,6 +188,8 @@ private final class WatcherWorker: @unchecked Sendable {
     func shutdown() { queue.async { [self] in stopStream(); notify = nil } }
 
     private func stopStream() {
+        directoryWatch?.cancel()
+        directoryWatch = nil
         if let stream {
             FSEventStreamStop(stream)
             FSEventStreamInvalidate(stream)

@@ -106,6 +106,8 @@ final class QuickSearchController: NSObject, NSWindowDelegate {
             styleMask: [.borderless, .fullSizeContentView, .nonactivatingPanel],
             backing: .buffered, defer: false
         )
+        window.scopeSelected = { [weak self] in self?.state.scopeSelection() ?? false }
+        window.revealSelected = { [weak self] in self?.state.revealSelection() }
         window.openSelected = { [weak self] in self?.state.openSelection() }
         window.selectCategory = { [weak self] category in self?.state.setCategory(category) }
         window.title = "Find Yoshi IT Search"
@@ -133,6 +135,8 @@ final class QuickSearchController: NSObject, NSWindowDelegate {
 
 final class QuickSearchWindow: NSPanel {
     var selectCategory: ((QuickSearchCategory) -> Void)?
+    var scopeSelected: (() -> Bool)?
+    var revealSelected: (() -> Void)?
     var openSelected: (() -> Void)?
 
     func handleOpenKey(_ event: NSEvent) -> Bool {
@@ -145,8 +149,20 @@ final class QuickSearchWindow: NSPanel {
         return true
     }
 
+    func handleFolderKey(_ event: NSEvent) -> Bool {
+        if event.type == .keyDown, (firstResponder as? NSTextView)?.hasMarkedText() != true {
+            let flags = event.modifierFlags.intersection([.command, .shift, .option, .control])
+            if flags.isEmpty, event.keyCode == 48, !event.isARepeat, scopeSelected?() == true { return true }
+            if flags == .command, [36, 76].contains(event.keyCode), let revealSelected {
+                if !event.isARepeat { revealSelected() }
+                return true
+            }
+        }
+        return false
+    }
+
     override func sendEvent(_ event: NSEvent) {
-        if handleOpenKey(event) { return }
+        if handleFolderKey(event) || handleOpenKey(event) { return }
         super.sendEvent(event)
     }
 

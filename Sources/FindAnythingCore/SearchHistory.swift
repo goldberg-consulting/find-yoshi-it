@@ -34,9 +34,8 @@ public actor SearchHistory {
         let scores = try scores(query, now: now)
         return documents.enumerated().sorted {
             let a = $0.element, b = $1.element
-            let ad = SearchPresentation.isDocument(extension: a.fileExtension), bd = SearchPresentation.isDocument(extension: b.fileExtension)
-            if ad != bd { return ad }
-            if a.nameMatched != b.nameMatched { return a.nameMatched }
+            let at = a.searchTier(query), bt = b.searchTier(query)
+            if at != bt { return at < bt }
             let av = scores[a.path, default: 0], bv = scores[b.path, default: 0]
             return av == bv ? $0.offset < $1.offset : av > bv
         }.map(\.element)

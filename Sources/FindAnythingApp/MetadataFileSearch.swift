@@ -87,10 +87,12 @@ final class MetadataFileSearch {
     }
 
     nonisolated static func result(path: String, request: SearchRequest, sources: [SourceRecord], title: String? = nil) -> SearchResult? {
+        if let prefix = request.folderPrefix, !path.hasPrefix(prefix) { return nil }
         let url = URL(fileURLWithPath: path)
         guard url.resolvingSymlinksInPath().path == url.standardizedFileURL.path,
               let source = sources.sorted(by: { $0.path.count > $1.path.count }).first(where: { path.hasPrefix($0.path == "/" ? "/" : $0.path + "/") && $0.availability != .offline && $0.availability != .paused && (request.sourceID == nil || request.sourceID == $0.id) }),
-              let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .contentModificationDateKey]), values.isRegularFile == true,
+              let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isDirectoryKey, .isPackageKey, .contentModificationDateKey]),
+              values.isRegularFile == true || (request.includesFolders && values.isDirectory == true && values.isPackage != true),
               FileManager.default.isReadableFile(atPath: path) else { return nil }
         let ext = url.pathExtension.lowercased()
         let isDocument = SearchPresentation.isDocument(extension: ext)
@@ -113,6 +115,10 @@ final class MetadataFileSearch {
         var result = SearchResult(fileID: Int64(bitPattern: hash | (1 << 63)), sourceID: source.id, sourceName: source.name, filename: url.lastPathComponent, path: path, fileExtension: ext, modifiedAt: modified, status: .queued, detail: "Found by macOS; content indexing may still be in progress.", score: 1, matchKind: "Filename match")
         let terms = request.query.split(whereSeparator: \.isWhitespace).map(String.init)
         let filenameMatch = terms.allSatisfy { url.lastPathComponent.range(of: $0, options: [.caseInsensitive, .diacriticInsensitive]) != nil }
+        if values.isDirectory == true {
+            guard filenameMatch else { return nil }
+            return .folder(path: path, sourceID: source.id, sourceName: source.name, availability: source.availability, named: true)
+        }
         let titleMatch = title.map { text in terms.allSatisfy { text.range(of: $0, options: [.caseInsensitive, .diacriticInsensitive]) != nil } } ?? false
         result.nameMatched = filenameMatch || titleMatch
         result.score = exact ? 2 : filenameMatch ? 0.2 : titleMatch ? 0.15 : 0.02

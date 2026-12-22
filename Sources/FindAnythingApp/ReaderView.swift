@@ -14,7 +14,13 @@ struct ReaderView: View {
                 Image(systemName: "sidebar.right").foregroundStyle(.tertiary)
             }.padding(.horizontal, 24).padding(.top, 48).padding(.bottom, 28)
 
-            if let result = model.selectedResult {
+            if let result = model.selectedResult, result.isFolder {
+                documentHeader(result)
+                Button("Search inside folder") {
+                    model.folderPath = result.path
+                    model.query = ""
+                }.padding(24)
+            } else if let result = model.selectedResult {
                 documentHeader(result)
                 VStack(alignment: .leading, spacing: 6) {
                     TextField("Search this document, then press Return…", text: $model.documentQuery)
@@ -85,8 +91,8 @@ struct ReaderView: View {
     private func documentHeader(_ result: SearchResult) -> some View {
         VStack(alignment: .leading, spacing: 13) {
             HStack(spacing: 8) {
-                Image(systemName: fileSymbol(result.fileExtension)).foregroundStyle(Palette.accent)
-                Text(result.fileExtension.isEmpty ? "FILE" : result.fileExtension.uppercased())
+                Image(systemName: result.isFolder ? "folder.fill" : fileSymbol(result.fileExtension)).foregroundStyle(Palette.accent)
+                Text(result.isFolder ? "FOLDER" : result.fileExtension.isEmpty ? "FILE" : result.fileExtension.uppercased())
                     .font(.system(size: 10, weight: .semibold)).tracking(1).foregroundStyle(.secondary)
                 Spacer()
                 Menu {
@@ -100,7 +106,7 @@ struct ReaderView: View {
             Text(result.filename).font(.system(size: 22, weight: .regular, design: .serif)).lineLimit(3).textSelection(.enabled)
             Text(result.path).font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(3).textSelection(.enabled)
             HStack(spacing: 8) {
-                Button { model.open(result) } label: { Label("Open original", systemImage: "arrow.up.right.square").font(.system(size: 11, weight: .medium)) }
+                Button { model.open(result) } label: { Label(result.isFolder ? "Open in Finder" : "Open original", systemImage: "arrow.up.right.square").font(.system(size: 11, weight: .medium)) }
                     .buttonStyle(.borderedProminent)
                 Button { model.reveal(result) } label: { Image(systemName: "folder").font(.system(size: 11)) }
                     .buttonStyle(.bordered).help("Reveal in Finder").accessibilityLabel("Reveal in Finder")

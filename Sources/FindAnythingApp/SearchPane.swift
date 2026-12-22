@@ -27,7 +27,7 @@ struct SearchPane: View {
 
             HStack(spacing: 12) {
                 Image(systemName: "magnifyingglass").font(.system(size: 20, weight: .regular)).foregroundStyle(Palette.accent)
-                TextField("An app or document name…", text: $model.query)
+                TextField("An app, folder, or file name…", text: $model.query)
                     .textFieldStyle(.plain).font(.system(size: 15)).focused(searchFocused)
                     .onSubmit { model.scheduleSearch(immediate: true) }
                     .accessibilityLabel("Search your library")
@@ -45,6 +45,11 @@ struct SearchPane: View {
             .shadow(color: .black.opacity(0.025), radius: 5, y: 2)
             .padding(.horizontal, 28)
 
+            if let path = model.folderPath {
+                Button { model.folderPath = nil } label: {
+                    Label(path, systemImage: "xmark.circle.fill").lineLimit(1).truncationMode(.middle)
+                }.padding(.horizontal, 28).help("Clear folder filter")
+            }
             if let status = model.searchStatus {
                 Text(status).font(.caption).foregroundStyle(.secondary)
                     .padding(.horizontal, 28).padding(.top, 8)
@@ -83,28 +88,22 @@ struct SearchPane: View {
                     ScrollViewReader { proxy in
                     ScrollView {
                         LazyVStack(spacing: 10) {
-                            if !model.applicationResults.isEmpty {
-                                SectionEyebrow(text: "Applications").frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 8)
-                                ForEach(model.applicationResults) { application in
-                                    ApplicationResultCard(application: application)
+                            ForEach(SearchRow.ordered(model.applicationResults, model.results, query: model.query)) { row in
+                                switch row {
+                                case .application(let app): ApplicationResultCard(application: app)
+                                case .group(let group): ResultGroupCard(group: group)
                                 }
-                                if !model.results.isEmpty {
-                                    SectionEyebrow(text: "Documents & other files").frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 8).padding(.top, 8)
-                                }
-                            }
-                            ForEach(ResultGroup.make(model.results)) { group in
-                                ResultGroupCard(group: group)
                             }
                         }.padding(.horizontal, 20).padding(.bottom, 24)
                     }
                     .onChange(of: model.selectedID) { _, _ in
                         if let result = model.selectedResult {
-                            proxy.scrollTo(result.filename.precomposedStringWithCanonicalMapping.lowercased(), anchor: .top)
+                            proxy.scrollTo(result.groupKey, anchor: .top)
                         }
                     }
                     .onAppear {
                         if let result = model.selectedResult {
-                            proxy.scrollTo(result.filename.precomposedStringWithCanonicalMapping.lowercased(), anchor: .top)
+                            proxy.scrollTo(result.groupKey, anchor: .top)
                         }
                     }
                     }
@@ -234,7 +233,7 @@ struct ResultCard: View {
         Button { model.selectedID = result.id } label: {
             VStack(alignment: .leading, spacing: 13) {
                 HStack(alignment: .top, spacing: 11) {
-                    Image(systemName: fileSymbol(result.fileExtension)).font(.system(size: 18, weight: .light))
+                    Image(systemName: result.isFolder ? "folder.fill" : fileSymbol(result.fileExtension)).font(.system(size: 18, weight: .light))
                         .foregroundStyle(Palette.accent).frame(width: 32, height: 34)
                         .background(Palette.accent.opacity(0.065), in: RoundedRectangle(cornerRadius: 7))
                     VStack(alignment: .leading, spacing: 5) {
@@ -258,8 +257,10 @@ struct ResultCard: View {
                         Text("Offline\(result.indexedAt.map { " · indexed " + $0.formatted(date: .abbreviated, time: .omitted) } ?? "")")
                     } else {
                         Text(result.sourceName).lineLimit(1)
-                        Text("·")
-                        Text(result.modifiedAt.formatted(date: .abbreviated, time: .omitted))
+                        if !result.isFolder {
+                            Text("·")
+                            Text(result.modifiedAt.formatted(date: .abbreviated, time: .omitted))
+                        }
                     }
                     Spacer(minLength: 4)
                     Text(statusLabel).lineLimit(1).foregroundStyle(result.status == .indexed ? Palette.accent : .secondary)

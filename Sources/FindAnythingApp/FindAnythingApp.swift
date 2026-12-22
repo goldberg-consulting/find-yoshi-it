@@ -127,7 +127,11 @@ struct LibraryView: View {
         .tint(Palette.accent)
         .onChange(of: model.query) { _, _ in model.scheduleSearch() }
         .onChange(of: model.mode) { _, _ in model.scheduleSearch(immediate: true) }
-        .onChange(of: model.sourceID) { _, _ in model.scheduleSearch(immediate: true) }
+        .onChange(of: model.sourceID) { _, newID in
+            if newID != nil { model.folderPath = nil }
+            model.scheduleSearch(immediate: true)
+        }
+        .onChange(of: model.folderPath) { _, _ in model.scheduleSearch(immediate: true) }
         .onChange(of: model.fileType) { _, _ in model.scheduleSearch(immediate: true) }
         .onChange(of: model.searchCategory) { _, _ in model.scheduleSearch(immediate: true) }
         .onChange(of: model.dateFilter) { _, _ in model.scheduleSearch(immediate: true) }

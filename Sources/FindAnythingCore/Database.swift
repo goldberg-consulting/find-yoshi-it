@@ -102,6 +102,11 @@ final class Database {
                 phase TEXT NOT NULL DEFAULT 'text', attempts INTEGER NOT NULL DEFAULT 0, retry_at REAL NOT NULL DEFAULT 0
             );
             CREATE INDEX IF NOT EXISTS jobs_ready ON jobs(phase,retry_at,file_id);
+            CREATE TABLE IF NOT EXISTS folders(
+                source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+                relative_path TEXT NOT NULL, name TEXT NOT NULL, generation TEXT NOT NULL,
+                PRIMARY KEY(source_id,relative_path)
+            );
             CREATE TABLE IF NOT EXISTS scan_directories(
                 source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE, relative_path TEXT NOT NULL,
                 done INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(source_id,relative_path)

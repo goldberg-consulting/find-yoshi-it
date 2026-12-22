@@ -8,6 +8,7 @@ final class AppModel: ObservableObject {
     @Published var sources: [SourceRecord] = []
     @Published var statistics = IndexStatistics()
     @Published var query = ""
+    @Published var folderPath: String?
     @Published var mode: SearchMode = .names
     @Published var sourceID: String?
     @Published var fileType = ""
@@ -140,6 +141,7 @@ final class AppModel: ObservableObject {
             await refresh(checkAvailability: true)
             ready = true
             for id in prioritized { enqueueScan(id) }
+            for id in try await writer.sourcesMissingFolderIndex() { enqueueScan(id) }
             networkRecovery = NetworkShareRecovery(homeSSID: homeNetworkName, targets: { [weak self] in
                 guard let engine = self?.engine else { return [] }
                 return (try? await engine.networkReconnectURLs()) ?? []
@@ -524,7 +526,8 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func adoptQuickSearch(query: String, category: QuickSearchCategory, documents: [SearchResult], applications: [ApplicationRecord], selected: QuickSearchItem?) {
+    func adoptQuickSearch(query: String, category: QuickSearchCategory, documents: [SearchResult], applications: [ApplicationRecord], selected: QuickSearchItem?, folderPath: String? = nil) {
+        self.folderPath = folderPath
         self.query = query
         mode = .names
         sourceID = nil
@@ -541,7 +544,7 @@ final class AppModel: ObservableObject {
             selectedID = documents.first?.id
             handoffPath = documents.first?.path
         }
-        searchContext = [query, mode.rawValue, sourceID ?? "", fileType, dateFilter, String(describing: searchCategory)]
+        searchContext = [query, mode.rawValue, sourceID ?? "", fileType, dateFilter, String(describing: searchCategory), folderPath ?? ""]
         loadReader()
         scheduleSearch(immediate: true)
     }
@@ -558,7 +561,7 @@ final class AppModel: ObservableObject {
 
     func scheduleSearch(immediate: Bool = false, background: Bool = false) {
         if background && isSearching { return }
-        let context = [query, mode.rawValue, sourceID ?? "", fileType, dateFilter, String(describing: searchCategory)]
+        let context = [query, mode.rawValue, sourceID ?? "", fileType, dateFilter, String(describing: searchCategory), folderPath ?? ""]
         if searchContext != nil, searchContext?.first != query { handoffPath = nil }
         let keepCurrentCards = searchContext == context && !results.isEmpty
         searchContext = context
@@ -582,7 +585,8 @@ final class AppModel: ObservableObject {
             default: after = nil
             }
             do {
-                let request = SearchRequest(query: self.query, mode: self.mode, sourceID: self.sourceID, fileExtension: self.fileType.isEmpty ? nil : self.fileType, modifiedAfter: after, category: self.searchCategory)
+                var request = SearchRequest(query: self.query, mode: self.mode, sourceID: self.sourceID, fileExtension: self.fileType.isEmpty ? nil : self.fileType, modifiedAfter: after, category: self.searchCategory)
+                request.folderPath = self.folderPath
                 let found = self.fileType == "app" ? [] : try await self.searchFiles(request, onUpdate: { [weak self] partial in
                     guard let self, !Task.isCancelled, revision == self.searchRevision else { return }
                     // A refresh must not replace hydrated cards with filename-only batches.
@@ -616,7 +620,7 @@ final class AppModel: ObservableObject {
         applicationSearchTask?.cancel()
         let query = query
         let scope = scopedSource?.path
-        let includeApps = (fileType.isEmpty || fileType == "app") && dateFilter == "any" && searchCategory == .all
+        let includeApps = folderPath == nil && (fileType.isEmpty || fileType == "app") && dateFilter == "any" && searchCategory == .all
         applicationSearchTask = Task { [weak self] in
             await Task.yield()
             guard let self, !Task.isCancelled else { return }
@@ -633,10 +637,12 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func quickSearchDocuments(_ query: String, category: FileSearchCategory = .all, onUpdate: (([SearchResult]) -> Void)? = nil) async throws -> [SearchResult] {
+    func quickSearchDocuments(_ query: String, category: FileSearchCategory = .all, folderPath: String? = nil, onUpdate: (([SearchResult]) -> Void)? = nil) async throws -> [SearchResult] {
         guard engine != nil, !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return [] }
         try Task.checkCancellation()
-        let found = try await searchFiles(SearchRequest(query: query, mode: .names, limit: 60, category: category), onUpdate: onUpdate)
+        var request = SearchRequest(query: query, mode: .names, limit: 60, category: category)
+        request.folderPath = folderPath
+        let found = try await searchFiles(request, onUpdate: onUpdate)
         let ranked = (try? await searchHistory?.rank(found, query: query)) ?? found
         try Task.checkCancellation()
         return Array(ranked.prefix(12))
@@ -648,7 +654,8 @@ final class AppModel: ObservableObject {
         let pipeline = FileSearchPipeline(
             names: { try await nameReader.search($0) },
             content: { try await contentReader.search($0) },
-            metadata: { await MetadataFileSearch.search($0, sources: sources) }
+            metadata: { await MetadataFileSearch.search($0, sources: sources) },
+            folders: { try await nameReader.searchFolders($0) }
         )
         return try await pipeline.search(request, onUpdate: onUpdate)
     }
@@ -745,7 +752,7 @@ final class AppModel: ObservableObject {
             await Task.yield()
             guard !Task.isCancelled, let self, self.selectedResult == result else { return }
             let canShowContent = result.map {
-                $0.status != .denied && ($0.availability != .offline || $0.offlineContentAllowed)
+                !$0.isFolder && $0.status != .denied && ($0.availability != .offline || $0.offlineContentAllowed)
             } ?? false
             // Search refreshes carry only matching snippets. Keep the full preview and
             // reader position until its replacement arrives for the same document.

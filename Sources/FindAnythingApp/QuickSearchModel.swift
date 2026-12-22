@@ -46,6 +46,7 @@ enum QuickSearchItem: Identifiable {
 /// Keeps the launcher's application lookup independent of the document search queue.
 @MainActor
 final class QuickSearchModel: ObservableObject {
+    @Published private(set) var folderPath: String?
     @Published private(set) var query = ""
     @Published private(set) var category: QuickSearchCategory = .all
     @Published private(set) var applications: [ApplicationRecord] = []
@@ -86,8 +87,16 @@ final class QuickSearchModel: ObservableObject {
         }
     }
 
+    var rows: [SearchRow] { SearchRow.ordered(applications, documents, query: query) }
+
     var items: [QuickSearchItem] {
-        applications.map(QuickSearchItem.application) + ResultGroup.make(documents).flatMap { expandedGroups.contains($0.id) ? $0.results : [$0.first] }.map(QuickSearchItem.document)
+        rows.flatMap { row -> [QuickSearchItem] in
+            switch row {
+            case .application(let app): return [.application(app)]
+            case .group(let group):
+                return (expandedGroups.contains(group.id) ? group.results : [group.first]).map(QuickSearchItem.document)
+            }
+        }
     }
 
     var isEmptyQuery: Bool { query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
@@ -95,6 +104,7 @@ final class QuickSearchModel: ObservableObject {
     func beginSession() {
         isVisible = true
         category = .all
+        folderPath = nil
         setQuery("")
         focusRequest = UUID()
         refreshTask?.cancel()
@@ -116,6 +126,7 @@ final class QuickSearchModel: ObservableObject {
 
     func setCategory(_ value: QuickSearchCategory) {
         guard category != value else { return }
+        if value == .applications { folderPath = nil }
         category = value
         setQuery(query)
     }
@@ -144,7 +155,7 @@ final class QuickSearchModel: ObservableObject {
             catch { return }
             guard let self else { return }
             do {
-                let results = try await self.library.quickSearchDocuments(requestedQuery, category: requestedCategory, onUpdate: { [weak self] partial in
+                let results = try await self.library.quickSearchDocuments(requestedQuery, category: requestedCategory, folderPath: self.folderPath, onUpdate: { [weak self] partial in
                     guard let self, !Task.isCancelled, self.isVisible, requestedRevision == self.revision else { return }
                     self.documents = Array(partial.prefix(12))
                     self.restoreSelection()
@@ -171,7 +182,7 @@ final class QuickSearchModel: ObservableObject {
 
     func transferToLibrary() {
         library.adoptQuickSearch(query: query, category: category, documents: documents,
-                                 applications: applications, selected: items.first { $0.id == selectedID })
+                                 applications: applications, selected: items.first { $0.id == selectedID }, folderPath: folderPath)
     }
 
     func moveSelection(_ offset: Int) {
@@ -181,6 +192,22 @@ final class QuickSearchModel: ObservableObject {
         let current = results.firstIndex { $0.id == selectedID } ?? (offset > 0 ? -1 : results.count)
         let next = min(max(current + offset, 0), results.count - 1)
         selectedID = results[next].id
+    }
+
+    func scopeSelection() -> Bool {
+        guard case .document(let folder) = items.first(where: { $0.id == selectedID }), folder.isFolder else { return false }
+        folderPath = folder.path
+        setQuery("")
+        return true
+    }
+
+    func clearScope() {
+        folderPath = nil
+        setQuery(query)
+    }
+
+    func revealSelection() {
+        if let selected = items.first(where: { $0.id == selectedID }) { reveal(selected) }
     }
 
     func openSelection() {
@@ -264,7 +291,7 @@ final class QuickSearchModel: ObservableObject {
 
     private func searchApplications(revision requestedRevision: Int) {
         applicationTask?.cancel()
-        guard category.includesApplications else { return }
+        guard folderPath == nil, category.includesApplications else { return }
         let requestedQuery = query
         applicationTask = Task { [weak self] in
             guard let self else { return }
@@ -280,7 +307,7 @@ final class QuickSearchModel: ObservableObject {
     }
 
     private func restoreSelection() {
-        guard !items.contains(where: { $0.id == selectedID }) else { return }
+        guard selectionWasMoved, items.contains(where: { $0.id == selectedID }) else { return }
         selectedID = items.first?.id
     }
 }

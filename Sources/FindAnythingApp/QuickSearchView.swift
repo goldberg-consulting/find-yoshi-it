@@ -12,6 +12,12 @@ struct QuickSearchView: View {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 26, weight: .light)).foregroundStyle(Palette.accent)
                     .accessibilityHidden(true)
+                if let path = model.folderPath {
+                    Button { model.clearScope() } label: {
+                        Label((path as NSString).lastPathComponent, systemImage: "xmark.circle.fill")
+                            .lineLimit(1).frame(maxWidth: 160)
+                    }.help("Clear folder filter · " + path)
+                }
                 QuickSearchField(
                     text: model.query, registerSearchField: registerSearchField,
                     changed: model.setQuery, move: model.moveSelection,
@@ -56,7 +62,8 @@ struct QuickSearchView: View {
             HStack(spacing: 14) {
                 Text("↑ ↓ Select").accessibilityLabel("Use up and down arrow keys to select a result")
                 Text("↩ Open").accessibilityLabel("Press Return to open the selected result")
-                Text("Right-click for Finder")
+                Text("⇥ Search folder")
+                Text("⌘↩ Reveal")
                 Text("esc Close").accessibilityLabel("Press Escape to close search")
                 Spacer()
                 Button("Open Library") { model.openLibrary?() }
@@ -94,21 +101,11 @@ struct QuickSearchView: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 3) {
-                        if !model.applications.isEmpty {
-                            sectionLabel("Applications")
-                            ForEach(model.applications) { app in
-                                resultRow(.application(app))
+                        ForEach(model.rows) { row in
+                            switch row {
+                            case .application(let app): resultRow(.application(app))
+                            case .group(let group): groupedRows(group)
                             }
-                        }
-                        let documents = model.documents.filter { SearchPresentation.isDocument(extension: $0.fileExtension) }
-                        let other = model.documents.filter { !SearchPresentation.isDocument(extension: $0.fileExtension) }
-                        if !documents.isEmpty {
-                            sectionLabel("Documents")
-                            ForEach(ResultGroup.make(documents)) { group in groupedRows(group) }
-                        }
-                        if !other.isEmpty {
-                            sectionLabel("Other files")
-                            ForEach(ResultGroup.make(other)) { group in groupedRows(group) }
                         }
                     }.padding(.horizontal, 10).padding(.vertical, 8)
                 }
@@ -138,12 +135,6 @@ struct QuickSearchView: View {
         }
     }
 
-    private func sectionLabel(_ title: String) -> some View {
-        Text(title.uppercased()).font(.system(size: 10, weight: .semibold)).tracking(1)
-            .foregroundStyle(.secondary).padding(.horizontal, 12).padding(.top, 10).padding(.bottom, 5)
-            .accessibilityAddTraits(.isHeader)
-    }
-
     private func resultRow(_ item: QuickSearchItem) -> some View {
         Button { model.open(item) } label: {
             HStack(spacing: 12) {
@@ -157,6 +148,7 @@ struct QuickSearchView: View {
                     case .document(let document):
                         HStack(spacing: 7) {
                             Text(document.filename).font(.system(size: 14, weight: .medium)).lineLimit(1)
+                            if document.isFolder { Text(document.matchKind).font(.caption).foregroundStyle(.secondary) }
                             if document.availability == .offline {
                                 Text("Offline").font(.system(size: 10)).foregroundStyle(.secondary)
                             }
@@ -201,7 +193,7 @@ struct QuickSearchView: View {
                 Image(systemName: "app").font(.system(size: 26)).foregroundStyle(Palette.accent)
             }
         case .document(let document):
-            Image(systemName: fileSymbol(document.fileExtension)).font(.system(size: 25, weight: .light))
+            Image(systemName: document.isFolder ? "folder.fill" : fileSymbol(document.fileExtension)).font(.system(size: 25, weight: .light))
                 .foregroundStyle(Palette.accent)
         }
     }
