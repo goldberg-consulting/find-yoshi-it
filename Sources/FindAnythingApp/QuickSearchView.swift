@@ -6,108 +6,206 @@ struct QuickSearchView: View {
     @ObservedObject var model: QuickSearchModel
     let registerSearchField: (NSTextField) -> Void
 
+    @State private var libraryButtonHovered = false
+
+    private var isCompact: Bool {
+        QuickSearchLayout.isCompact(
+            isEmptyQuery: model.isEmptyQuery,
+            folderPath: model.folderPath,
+            errorMessage: model.errorMessage,
+            searchStatus: model.searchStatus
+        )
+    }
+
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 16) {
-                Image(systemName: "magnifyingglass")
-                    .font(.system(size: 26, weight: .light)).foregroundStyle(Palette.accent)
-                    .accessibilityHidden(true)
-                if let path = model.folderPath {
-                    Button { model.clearScope() } label: {
-                        Label((path as NSString).lastPathComponent, systemImage: "xmark.circle.fill")
-                            .lineLimit(1).frame(maxWidth: 160)
-                    }.help("Clear folder filter · " + path)
+            searchHeader
+            if !isCompact {
+                categoryBar
+                Divider().overlay(Color.primary.opacity(0.08))
+                resultArea
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                if let status = model.searchStatus {
+                    Text(status)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 20)
+                        .padding(.vertical, 7)
                 }
-                QuickSearchField(
-                    text: model.query, registerSearchField: registerSearchField,
-                    changed: model.setQuery, move: model.moveSelection,
-                    submitted: model.openSelection, cancelled: { model.dismiss?() }
-                )
-                .frame(height: 42)
-                if model.searchingDocuments {
-                    ProgressView().controlSize(.small).accessibilityLabel("Searching documents")
+                if let error = model.errorMessage {
+                    Text(error)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(.red)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 20)
+                        .padding(.vertical, 7)
+                        .accessibilityLabel("Search status: \(error)")
                 }
+                Divider().overlay(Color.primary.opacity(0.08))
+                footerBar
             }
-            .padding(.horizontal, 24).padding(.vertical, 17)
-            HStack(spacing: 8) {
-                ForEach(QuickSearchCategory.allCases, id: \.self) { category in
-                    Button { model.setCategory(category) } label: {
-                        HStack(spacing: 6) {
-                            Text(category.title)
-                            Text("⌘" + category.shortcut).foregroundStyle(.secondary)
-                        }
-                        .font(.system(size: 11, weight: .medium))
-                        .padding(.horizontal, 10).padding(.vertical, 6)
-                        .background(model.category == category ? Palette.accent.opacity(0.13) : Color.clear, in: RoundedRectangle(cornerRadius: 6))
-                    }
-                    .buttonStyle(.plain).focusable(false)
-                    .accessibilityLabel("\(category.title), Command \(category.shortcut)")
-                    .accessibilityAddTraits(model.category == category ? .isSelected : [])
-                }
-                Spacer()
-            }.padding(.horizontal, 20).padding(.bottom, 12)
-            Divider()
-            resultArea.frame(maxWidth: .infinity, maxHeight: .infinity)
-            if let status = model.searchStatus {
-                Text(status).font(.system(size: 12)).foregroundStyle(.secondary)
-                    .padding(.horizontal, 20).padding(.vertical, 8)
-            }
-            if let error = model.errorMessage {
-                Text(error).font(.system(size: 12)).foregroundStyle(.red)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 20).padding(.vertical, 8)
-                    .accessibilityLabel("Search status: \(error)")
-            }
-            Divider()
-            HStack(spacing: 14) {
-                Text("↑ ↓ Select").accessibilityLabel("Use up and down arrow keys to select a result")
-                Text("↩ Open").accessibilityLabel("Press Return to open the selected result")
-                Text("⇥ Search folder")
-                Text("⌘↩ Reveal")
-                Text("esc Close").accessibilityLabel("Press Escape to close search")
-                Spacer()
-                Button("Open Library") { model.openLibrary?() }
-                    .buttonStyle(.plain).foregroundStyle(Palette.accent)
-                    .accessibilityHint("Open the full Trove library window")
-            }
-            .font(.system(size: 11)).foregroundStyle(.secondary)
-            .padding(.horizontal, 20).padding(.vertical, 13)
         }
-        .frame(width: 720, height: 510)
-        .background(Palette.paper)
-        .clipShape(RoundedRectangle(cornerRadius: 16))
-        .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(Palette.line, lineWidth: 1))
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .background(Color.clear)
+        .clipShape(RoundedRectangle(cornerRadius: QuickSearchLayout.cornerRadius))
+        .overlay(
+            RoundedRectangle(cornerRadius: QuickSearchLayout.cornerRadius)
+                .strokeBorder(Color.primary.opacity(0.14), lineWidth: 1)
+        )
         .tint(Palette.accent)
+    }
+
+    private var searchHeader: some View {
+        HStack(spacing: 14) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 22, weight: .regular))
+                .foregroundStyle(Palette.accent)
+                .accessibilityHidden(true)
+
+            if let path = model.folderPath {
+                ScopeChip(
+                    title: (path as NSString).lastPathComponent,
+                    helpText: "Clear folder filter · " + path,
+                    onClear: model.clearScope
+                )
+                .frame(maxWidth: 170)
+            } else if isCompact && model.category != .all {
+                ScopeChip(
+                    title: model.category.title,
+                    symbol: "line.3.horizontal.decrease.circle",
+                    helpText: "Show all categories (⌘0)",
+                    onClear: { model.setCategory(.all) }
+                )
+            }
+
+            QuickSearchField(
+                text: model.query,
+                registerSearchField: registerSearchField,
+                changed: model.setQuery,
+                move: model.moveSelection,
+                submitted: model.openSelection,
+                cancelled: { model.dismiss?() }
+            )
+            .frame(height: 36)
+
+            if model.searchingDocuments {
+                ProgressView()
+                    .controlSize(.small)
+                    .accessibilityLabel("Searching documents")
+            } else if isCompact {
+                Button { model.openLibrary?() } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "books.vertical")
+                            .font(.system(size: 12, weight: .medium))
+                        Text("Library")
+                            .font(.system(size: 11.5, weight: .medium))
+                    }
+                    .foregroundStyle(libraryButtonHovered ? Palette.accent : .secondary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(
+                        Color.primary.opacity(libraryButtonHovered ? 0.08 : 0.04),
+                        in: RoundedRectangle(cornerRadius: 7)
+                    )
+                    .contentShape(RoundedRectangle(cornerRadius: 7))
+                }
+                .buttonStyle(.plain)
+                .focusable(false)
+                .onHover { libraryButtonHovered = $0 }
+                .accessibilityHint("Open the full Trove library window")
+            }
+        }
+        .padding(.horizontal, 20)
+        .frame(height: isCompact ? QuickSearchLayout.compactHeight : 68)
+    }
+
+    private var categoryBar: some View {
+        HStack(spacing: 6) {
+            ForEach(QuickSearchCategory.allCases, id: \.self) { category in
+                QuickSearchCategoryChip(
+                    category: category,
+                    selected: model.category == category,
+                    action: { model.setCategory(category) }
+                )
+            }
+            Spacer()
+        }
+        .padding(.horizontal, 18)
+        .padding(.bottom, 10)
+        .frame(height: 40)
+    }
+
+    private var footerBar: some View {
+        HStack(spacing: 14) {
+            Text("↑ ↓ Select").accessibilityLabel("Use up and down arrow keys to select a result")
+            Text("↩ Open").accessibilityLabel("Press Return to open the selected result")
+            Text("⇥ Search folder")
+            Text("⌘↩ Reveal")
+            Text("esc Close").accessibilityLabel("Press Escape to close search")
+            Spacer()
+            Button("Open Library") { model.openLibrary?() }
+                .buttonStyle(.plain)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(Palette.accent)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(
+                    Palette.accent.opacity(libraryButtonHovered ? 0.14 : 0),
+                    in: RoundedRectangle(cornerRadius: 5)
+                )
+                .onHover { libraryButtonHovered = $0 }
+                .accessibilityHint("Open the full Trove library window")
+        }
+        .font(.system(size: 11))
+        .foregroundStyle(.secondary)
+        .padding(.horizontal, 20)
+        .frame(height: 38)
     }
 
     @ViewBuilder
     private var resultArea: some View {
-        if model.isEmptyQuery {
-            VStack(spacing: 15) {
-                Image(systemName: "command").font(.system(size: 35, weight: .ultraLight))
-                    .foregroundStyle(Palette.accent).accessibilityHidden(true)
-                Text("What are you looking for?").font(.system(size: 20, weight: .medium))
-                Text(model.category == .applications ? "Type an application name." : model.category == .documents ? "Find a document by name or words inside it." : model.category == .other ? "Find code, images, and other files." : "Names appear first, followed by matches inside documents.")
-                    .font(.system(size: 13)).foregroundStyle(.secondary)
-            }.padding(24)
-        } else if model.items.isEmpty {
-            VStack(spacing: 10) {
-                Text(model.searchingDocuments ? "Looking through your library…" : "No matches found")
-                    .font(.system(size: 17, weight: .medium))
-                Text(model.searchingDocuments ? "Applications appear as soon as they match." : "Try part of an app or filename. Open Library for broader content search.")
-                    .font(.system(size: 13)).foregroundStyle(.secondary)
-            }.padding(24)
+        if model.items.isEmpty {
+            VStack(spacing: 6) {
+                Text(
+                    model.isEmptyQuery
+                        ? "Type to search inside \((model.folderPath as NSString?)?.lastPathComponent ?? "this folder")"
+                        : model.searchingDocuments ? "Looking through your library…" : "No matches found"
+                )
+                .font(.system(size: 14, weight: .medium))
+                Text(
+                    model.isEmptyQuery
+                        ? "Matches filenames first, followed by passages inside documents."
+                        : model.searchingDocuments
+                            ? "Applications appear as soon as they match."
+                            : "Try part of an app or filename, or open Library for broader content search."
+                )
+                .font(.system(size: 12))
+                .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .padding(.horizontal, 24)
         } else {
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 3) {
                         ForEach(model.rows) { row in
                             switch row {
-                            case .application(let app): resultRow(.application(app))
-                            case .group(let group): groupedRows(group)
+                            case .application(let app):
+                                QuickSearchResultRow(
+                                    item: .application(app),
+                                    query: model.query,
+                                    selected: QuickSearchItem.application(app).id == model.selectedID,
+                                    onOpen: { model.open(.application(app)) },
+                                    onReveal: { model.reveal(.application(app)) }
+                                )
+                            case .group(let group):
+                                groupedRows(group)
                             }
                         }
-                    }.padding(.horizontal, 10).padding(.vertical, 8)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
                 }
                 .onChange(of: model.selectedID) { _, selection in
                     guard let selection else { return }
@@ -119,88 +217,205 @@ struct QuickSearchView: View {
 
     private func groupedRows(_ group: ResultGroup) -> some View {
         VStack(alignment: .leading, spacing: 3) {
-            resultRow(.document(group.first))
+            QuickSearchResultRow(
+                item: .document(group.first),
+                query: model.query,
+                selected: QuickSearchItem.document(group.first).id == model.selectedID,
+                onOpen: { model.open(.document(group.first)) },
+                onReveal: { model.reveal(.document(group.first)) }
+            )
             if group.results.count > 1 {
                 Button { model.toggleGroup(group.id) } label: {
-                    Label("\(group.results.count) locations / versions", systemImage: model.expandedGroups.contains(group.id) ? "chevron.down" : "chevron.right")
-                        .font(.system(size: 11)).foregroundStyle(Palette.accent)
-                }.buttonStyle(.plain).padding(.leading, 50)
+                    Label(
+                        "\(group.results.count) locations / versions",
+                        systemImage: model.expandedGroups.contains(group.id) ? "chevron.down" : "chevron.right"
+                    )
+                    .font(.system(size: 11.5, weight: .medium))
+                    .monospacedDigit()
+                    .foregroundStyle(Palette.accent)
+                    .padding(.vertical, 3)
+                }
+                .buttonStyle(.plain)
+                .padding(.leading, 52)
                 .accessibilityLabel("Toggle \(group.first.filename), \(group.results.count) locations or versions")
                 if model.expandedGroups.contains(group.id) {
                     ForEach(Array(group.results.dropFirst()), id: \.path) { document in
-                        resultRow(.document(document)).padding(.leading, 14)
+                        QuickSearchResultRow(
+                            item: .document(document),
+                            query: model.query,
+                            selected: QuickSearchItem.document(document).id == model.selectedID,
+                            onOpen: { model.open(.document(document)) },
+                            onReveal: { model.reveal(.document(document)) }
+                        )
+                        .padding(.leading, 14)
                     }
                 }
             }
         }
     }
+}
 
-    private func resultRow(_ item: QuickSearchItem) -> some View {
-        Button { model.open(item) } label: {
+private struct QuickSearchCategoryChip: View {
+    let category: QuickSearchCategory
+    let selected: Bool
+    let action: () -> Void
+
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                Text(category.title)
+                    .foregroundStyle(selected ? Palette.accent : .primary)
+                Text("⌘" + category.shortcut)
+                    .monospacedDigit()
+                    .foregroundStyle(selected ? Palette.accent.opacity(0.85) : .secondary)
+            }
+            .font(.system(size: 11.5, weight: selected ? .semibold : .medium))
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(
+                selected
+                    ? Palette.accent.opacity(0.16)
+                    : (isHovered ? Color.primary.opacity(0.06) : Color.clear),
+                in: RoundedRectangle(cornerRadius: 6)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 6)
+                    .strokeBorder(selected ? Palette.accent.opacity(0.32) : Color.clear, lineWidth: 1)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 6))
+        }
+        .buttonStyle(.plain)
+        .focusable(false)
+        .onHover { isHovered = $0 }
+        .accessibilityLabel("\(category.title), Command \(category.shortcut)")
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+}
+
+private struct QuickSearchResultRow: View {
+    let item: QuickSearchItem
+    let query: String
+    let selected: Bool
+    let onOpen: () -> Void
+    let onReveal: () -> Void
+
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: onOpen) {
             HStack(spacing: 12) {
-                itemIcon(item).frame(width: 34, height: 34).accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 4) {
+                rowIcon
+                    .accessibilityHidden(true)
+
+                VStack(alignment: .leading, spacing: 3) {
                     switch item {
                     case .application(let app):
-                        Text(app.name).font(.system(size: 14, weight: .medium)).lineLimit(1)
-                        Text(app.path).font(.system(size: 11)).foregroundStyle(.secondary)
-                            .lineLimit(1).truncationMode(.middle)
+                        Text(SearchHighlight.highlighted(app.name, query: query, fontSize: 13.5, highlightBackground: false))
+                            .font(.system(size: 13.5, weight: .medium))
+                            .lineLimit(1)
+                        Text(app.path)
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
                     case .document(let document):
                         HStack(spacing: 7) {
-                            Text(document.filename).font(.system(size: 14, weight: .medium)).lineLimit(1)
-                            if document.isFolder { Text(document.matchKind).font(.caption).foregroundStyle(.secondary) }
+                            Text(SearchHighlight.highlighted(document.filename, query: query, fontSize: 13.5, highlightBackground: false))
+                                .font(.system(size: 13.5, weight: .medium))
+                                .lineLimit(1)
+                            if document.isFolder {
+                                Text(document.matchKind)
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(.secondary)
+                            }
                             if document.availability == .offline {
-                                Text("Offline").font(.system(size: 10)).foregroundStyle(.secondary)
+                                Label("Offline", systemImage: "wifi.slash")
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(.orange)
                             }
                         }
-                        Text(document.path).font(.system(size: 11)).foregroundStyle(.secondary)
-                            .lineLimit(1).truncationMode(.middle)
+                        Text(document.path)
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
                         if let passage = document.passages.first, !passage.text.isEmpty {
-                            Text("\(passage.location) · \(passage.text)")
-                                .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(2)
+                            let snippet = SearchHighlight.centeredSnippet(passage.text, query: query, maxLength: 190)
+                            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                                Text(passage.location)
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(Palette.accent)
+                                    .lineLimit(1)
+                                Text(SearchHighlight.highlighted(snippet, query: query, fontSize: 11.5))
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(2)
+                            }
                         }
                     }
-                }.frame(maxWidth: .infinity, alignment: .leading)
-                if item.id == model.selectedID {
-                    Image(systemName: "return").font(.system(size: 12)).foregroundStyle(Palette.accent)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                if selected {
+                    Image(systemName: "return")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Palette.accent)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 4)
+                        .background(Palette.accent.opacity(0.14), in: RoundedRectangle(cornerRadius: 5))
                         .accessibilityHidden(true)
                 }
             }
-            .padding(.horizontal, 12).padding(.vertical, 10)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(item.id == model.selectedID ? Palette.accent.opacity(0.12) : Color.clear, in: RoundedRectangle(cornerRadius: 9))
+            .background(
+                selected
+                    ? Palette.accent.opacity(0.15)
+                    : (isHovered ? Color.primary.opacity(0.06) : Color.clear),
+                in: RoundedRectangle(cornerRadius: 9)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 9)
+                    .strokeBorder(selected ? Palette.accent.opacity(0.28) : Color.clear, lineWidth: 1)
+            )
             .contentShape(RoundedRectangle(cornerRadius: 9))
         }
         .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
         .contextMenu {
-            Button("Open") { model.open(item) }
-            Button("Reveal in Finder") { model.reveal(item) }
+            Button("Open", action: onOpen)
+            Button("Reveal in Finder", action: onReveal)
         }
-        .accessibilityAction(named: Text("Reveal in Finder")) { model.reveal(item) }
-        .accessibilityLabel(accessibilityLabel(item))
+        .accessibilityAction(named: Text("Reveal in Finder"), onReveal)
+        .accessibilityLabel(accessibilityLabel)
         .accessibilityHint("Open this result, or use its context menu to reveal it in Finder")
-        .accessibilityAddTraits(item.id == model.selectedID ? [.isSelected] : [])
+        .accessibilityAddTraits(selected ? [.isSelected] : [])
         .id(item.id)
     }
 
     @ViewBuilder
-    private func itemIcon(_ item: QuickSearchItem) -> some View {
+    private var rowIcon: some View {
         switch item {
         case .application(let app):
-            if let icon = model.applicationIcon(app) {
-                Image(nsImage: icon).resizable().scaledToFit()
-            } else {
-                Image(systemName: "app").font(.system(size: 26)).foregroundStyle(Palette.accent)
-            }
+            FileIconView(path: app.path, isFolder: false, fileExtension: "app", isOffline: false, size: 32)
         case .document(let document):
-            Image(systemName: document.isFolder ? "folder.fill" : fileSymbol(document.fileExtension)).font(.system(size: 25, weight: .light))
-                .foregroundStyle(Palette.accent)
+            FileIconView(
+                path: document.path,
+                isFolder: document.isFolder,
+                fileExtension: document.fileExtension,
+                isOffline: document.availability == .offline,
+                size: 30
+            )
         }
     }
 
-    private func accessibilityLabel(_ item: QuickSearchItem) -> String {
+    private var accessibilityLabel: String {
         switch item {
-        case .application(let app): return "\(app.name), application, \(app.path)"
+        case .application(let app):
+            return "\(app.name), application, \(app.path)"
         case .document(let document):
             let passage = document.passages.first
             return "\(document.filename), \(document.sourceName), \(document.availability == .offline ? "offline, " : "")\(passage?.location ?? document.path)"
@@ -227,7 +442,7 @@ private struct QuickSearchField: NSViewRepresentable {
         field.isSelectable = true
         field.drawsBackground = false
         field.focusRingType = .none
-        field.font = .systemFont(ofSize: 25, weight: .regular)
+        field.font = .systemFont(ofSize: 22, weight: .regular)
         field.placeholderString = "Search apps and files"
         field.lineBreakMode = .byTruncatingTail
         field.usesSingleLineMode = true

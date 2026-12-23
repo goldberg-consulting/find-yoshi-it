@@ -14,8 +14,8 @@ struct AddSourceView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            VStack(alignment: .leading, spacing: 7) {
-                Text("Add a source").font(.system(size: 27, design: .serif))
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Add a source").font(.system(size: 22, weight: .semibold))
                 Text("Connect your NAS or choose folders on this Mac. Add more places any time.")
                     .font(.system(size: 13)).foregroundStyle(.secondary)
             }.padding(24)
@@ -108,8 +108,8 @@ struct AddSourceView: View {
                 .labelsHidden().toggleStyle(.checkbox).disabled(connection.isConnecting || isAdding)
             VStack(alignment: .leading, spacing: 3) {
                 Text(share.name).font(.system(size: 13, weight: .semibold)).lineLimit(1)
-                Text(share.server).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
-                Text(share.path).font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                Text(share.server).font(.system(size: 11.5)).foregroundStyle(.secondary).lineLimit(1)
+                Text(share.path).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
             }.frame(maxWidth: .infinity, alignment: .leading)
             Button("Choose folders…") { model.chooseFolders(at: URL(fileURLWithPath: share.path, isDirectory: true)) }
                 .buttonStyle(.link).font(.system(size: 11)).disabled(connection.isConnecting || isAdding)

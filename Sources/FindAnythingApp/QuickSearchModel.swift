@@ -73,7 +73,6 @@ final class QuickSearchModel: ObservableObject {
     private var revision = 0
     private var isVisible = false
     private var selectionWasMoved = false
-    private var icons: [String: NSImage] = [:]
 
     private var catalogSubscription: AnyCancellable?
 
@@ -287,7 +286,9 @@ final class QuickSearchModel: ObservableObject {
         }
     }
 
-    func applicationIcon(_ app: ApplicationRecord) -> NSImage? { icons[app.path] }
+    func applicationIcon(_ app: ApplicationRecord) -> NSImage? {
+        FileIconCache.shared.cachedIcon(path: app.path)
+    }
 
     private func searchApplications(revision requestedRevision: Int) {
         applicationTask?.cancel()
@@ -297,8 +298,8 @@ final class QuickSearchModel: ObservableObject {
             guard let self else { return }
             let results = await self.library.findApplications(requestedQuery, limit: 6)
             guard !Task.isCancelled, self.isVisible, requestedRevision == self.revision else { return }
-            for app in results where self.icons[app.path] == nil {
-                self.icons[app.path] = NSWorkspace.shared.icon(forFile: app.path)
+            for app in results {
+                FileIconCache.shared.preload(path: app.path)
             }
             self.applications = results
             if !self.selectionWasMoved { self.selectedID = self.items.first?.id }
