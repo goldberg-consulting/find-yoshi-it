@@ -110,8 +110,8 @@ final class QuickSearchController: NSObject, NSWindowDelegate {
         window.revealSelected = { [weak self] in self?.state.revealSelection() }
         window.openSelected = { [weak self] in self?.state.openSelection() }
         window.selectCategory = { [weak self] category in self?.state.setCategory(category) }
-        window.title = "Find Yoshi IT Search"
-        window.setAccessibilityLabel("Find Yoshi IT Search")
+        window.title = "Trove Search"
+        window.setAccessibilityLabel("Trove Search")
         window.isFloatingPanel = true
         window.becomesKeyOnlyIfNeeded = false
         window.level = .floating

@@ -6,7 +6,7 @@ struct NetworkSettings {
     private static let homeNetworkKey = "FindAnything.homeNetworkName"
 
     var homeNetworkName: String {
-        defaults.string(forKey: Self.homeNetworkKey) ?? "Gondor"
+        defaults.string(forKey: Self.homeNetworkKey) ?? ""
     }
 
     @discardableResult
@@ -39,7 +39,7 @@ struct NetworkSettingsView: View {
             TextField("Home Wi-Fi name", text: $name)
                 .textFieldStyle(.roundedBorder)
                 .onSubmit { save() }
-            Text("Enter the Wi-Fi name exactly, including capitalization. On Ethernet, or when macOS hides the Wi-Fi name, Find Yoshi IT checks whether your saved NAS is reachable.")
+            Text("Enter the Wi-Fi name exactly, including capitalization. On Ethernet, or when macOS hides the Wi-Fi name, Trove checks whether your saved NAS is reachable.")
                 .font(.callout).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             HStack {

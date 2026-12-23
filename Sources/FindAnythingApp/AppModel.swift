@@ -160,7 +160,7 @@ final class AppModel: ObservableObject {
                 .sink { [weak self] _ in self?.networkRecovery?.check() }
             if arguments.contains("--smoke-test") {
                 let report: [String: Any] = [
-                    "app": "Find Yoshi IT", "ready": true, "sourceCount": sources.count,
+                    "app": "Trove", "ready": true, "sourceCount": sources.count,
                     "semanticAvailable": statistics.semanticAvailable, "modelDescription": statistics.modelDescription,
                     "files": statistics.files, "passages": statistics.passages
                 ]

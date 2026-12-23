@@ -5,7 +5,7 @@ import FindAnythingCore
     static func main() async throws {
         let arguments = CommandLine.arguments
         guard arguments.count >= 2 else {
-            print("Usage: swift run -c release FindYoshiBenchmark /path/to/Library.sqlite [--migrate] [--names-only]")
+            print("Usage: swift run -c release TroveBenchmark /path/to/Library.sqlite [--migrate] [--names-only]")
             return
         }
         let url = URL(fileURLWithPath: arguments[1])

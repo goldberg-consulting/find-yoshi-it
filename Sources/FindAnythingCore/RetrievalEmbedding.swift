@@ -9,8 +9,17 @@ public final class RetrievalEmbedding {
     private let tokenizer: WordPieceTokenizer
     private var cache: [String: [Float]] = [:]
 
+    public static func configuredModelDirectory(environment: [String: String] = ProcessInfo.processInfo.environment) -> URL? {
+        for key in ["TROVE_MODEL_DIR", "FINDYOSHI_MODEL_DIR"] {
+            if let value = environment[key], !value.isEmpty {
+                return URL(fileURLWithPath: value)
+            }
+        }
+        return nil
+    }
+
     public init?(directory: URL? = nil) {
-        let root = directory ?? ProcessInfo.processInfo.environment["FINDYOSHI_MODEL_DIR"].map { URL(fileURLWithPath: $0) }
+        let root = directory ?? Self.configuredModelDirectory()
             ?? Bundle.main.resourceURL?.appendingPathComponent("SemanticModel")
         guard let root,
               let data = try? Data(contentsOf: root.appendingPathComponent("manifest.json")),

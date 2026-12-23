@@ -30,7 +30,7 @@ struct FindAnythingApp: App {
     }
 
     var body: some Scene {
-        Window("Find Yoshi IT", id: "library") {
+        Window("Trove", id: "library") {
             LibrarySceneView(runtime: runtime, delegate: delegate)
                 .environmentObject(model)
                 .frame(minWidth: 1020, minHeight: 660)

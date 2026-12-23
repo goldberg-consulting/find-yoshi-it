@@ -12,7 +12,7 @@ struct LibrarySidebar: View {
                     Image(systemName: "sparkle.magnifyingglass").font(.system(size: 20, weight: .medium)).foregroundStyle(Palette.paper)
                 }
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Find Yoshi IT").font(.system(size: 15, weight: .semibold))
+                    Text("Trove").font(.system(size: 15, weight: .semibold))
                     Text("Your knowledge, nearby.").font(.system(size: 10)).foregroundStyle(.secondary)
                 }
             }

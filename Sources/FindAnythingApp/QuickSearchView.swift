@@ -68,7 +68,7 @@ struct QuickSearchView: View {
                 Spacer()
                 Button("Open Library") { model.openLibrary?() }
                     .buttonStyle(.plain).foregroundStyle(Palette.accent)
-                    .accessibilityHint("Open the full Find Yoshi IT library window")
+                    .accessibilityHint("Open the full Trove library window")
             }
             .font(.system(size: 11)).foregroundStyle(.secondary)
             .padding(.horizontal, 20).padding(.vertical, 13)

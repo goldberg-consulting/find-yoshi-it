@@ -7,7 +7,7 @@ final class NetworkSettingsTests: XCTestCase {
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         var settings = NetworkSettings(defaults: defaults)
-        XCTAssertEqual(settings.homeNetworkName, "Gondor")
+        XCTAssertEqual(settings.homeNetworkName, "")
         XCTAssertTrue(settings.saveHomeNetworkName("  Rivendell  "))
         XCTAssertEqual(NetworkSettings(defaults: defaults).homeNetworkName, "Rivendell")
         XCTAssertFalse(settings.saveHomeNetworkName(" \n "))

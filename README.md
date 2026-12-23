@@ -1,10 +1,8 @@
-# Find Yoshi IT
-
-### Pronounced “find yo shit.” Built for the moment you have to.
+# Trove
 
 You saved it somewhere sensible. Unfortunately, that was three Tuesdays ago, and the sensible place was a folder called `New Folder (7)`.
 
-**Find Yoshi IT** is a native macOS launcher and local document search app. Find the app, the filename, or the sentence you remember from a PDF whose name has completely escaped you.
+**Trove** is a native macOS launcher and local document search app. Find the app, the filename, or the sentence you remember from a PDF whose name has completely escaped you.
 
 Your files stay where you put them. Search, OCR, embeddings, and the index stay on your Mac. Your NAS may leave the chat. Your catalog does not.
 
@@ -54,7 +52,7 @@ Select a folder and press **Return** to open it in Finder, **Command–Return** 
 
 Successful opens influence future ranking locally. Application discovery covers standard application folders, running apps, and exact-name macOS registration lookup.
 
-If macOS Vision fails, Find Yoshi IT can use a locally installed Homebrew Tesseract for OCR. If macOS provides no event history, the app watches the source root and reconciles subfolders periodically.
+If macOS Vision fails, Trove can use a locally installed Homebrew Tesseract for OCR. If macOS provides no event history, the app watches the source root and reconciles subfolders periodically.
 
 Dependency folders such as `.venv` and `node_modules` are hidden from ordinary results. Explicit directory queries or exact filenames can reveal them. Custom source exclusions still prevent indexing.
 
@@ -66,7 +64,7 @@ Use **Add a source** to choose folders, external drives, or mounted SMB shares. 
 
 ### Your NAS has left the chat
 
-Unplug Ethernet. Wander onto Wi-Fi. Close the laptop. The shares may disappear; their catalog stays put. Remembered SMB sources survive disconnects and app restarts. The app checks after Ethernet/Wi-Fi changes, wake, and mount changes, with a one-minute retry while running. Set the home Wi-Fi name in **Library → Home Network…** (also in the app menu). It defaults to **Gondor**, is saved across launches, and takes effect immediately; known other Wi-Fi networks suppress automatic reconnects. On Ethernet, or when macOS hides the Wi-Fi name, the saved NAS address must answer a bounded SMB reachability check before reconnecting. Only sources you explicitly add to the library are reconnected and indexed. Gondor is a default, not a networking protocol; please replace it if your router owes allegiance to another kingdom.
+Unplug Ethernet. Wander onto Wi-Fi. Close the laptop. The shares may disappear; their catalog stays put. Remembered SMB sources survive disconnects and app restarts. The app checks after Ethernet/Wi-Fi changes, wake, and mount changes, with a one-minute retry while running. Set the home Wi-Fi name in **Library → Home Network…** (also in the app menu). It is unset by default, saved across launches, and takes effect immediately; known other Wi-Fi networks suppress automatic reconnects. On Ethernet, or when macOS hides the Wi-Fi name, the saved NAS address must answer a bounded SMB reachability check before reconnecting. Only sources you explicitly add to the library are reconnected and indexed.
 
 No dramatic “WHERE IS THE SERVER?” sign-in parade: background reconnects use macOS-saved credentials without sign-in dialogs, allow at most two pending mounts, and cancel mount attempts after 20 seconds. Paused sources are excluded. Missing shares keep their catalog and offline-content settings; returning mounts must match the saved filesystem identity, including the account, before scanning resumes. If saved credentials cannot reconnect, use **Add a source → Connect** to sign in again. Network availability probes have a three-second caller deadline so an unresponsive mount does not block the search engine during routine checks.
 
@@ -94,19 +92,19 @@ Requires Xcode with the macOS SDK and Swift 6. Targets macOS 14 or later.
 
 ```sh
 ./scripts/package-app.sh release
-open 'build/Find Yoshi IT.app'
+open 'build/Trove.app'
 swift test --disable-sandbox
 ```
 
 To build directly into your Applications folder:
 
 ```sh
-./scripts/package-app.sh release "$HOME/Applications/Find Yoshi IT.app"
+./scripts/package-app.sh release "$HOME/Applications/Trove.app"
 ```
 
 The package uses Apple frameworks and system SQLite without third-party Swift package dependencies. The script creates and verifies an ad-hoc signature. Developer ID signing and notarization are not configured.
 
-Internal module names, the bundle identifier, and `~/Library/Application Support/FindAnything/` retain their original identifiers for compatibility with existing indexes and preferences. The executable is `FindYoshiIT`.
+Internal module names, the bundle identifier, and `~/Library/Application Support/FindAnything/` retain their original identifiers for compatibility with existing indexes and preferences. The executable is `Trove`.
 
 Development options include `--data-dir /absolute/path`, `--index-folder /absolute/path`, `--search 'query'`, and `--smoke-test`. Keep the index on local storage rather than SMB. Generated artifacts and runtime databases are excluded from version control.
 
@@ -135,8 +133,8 @@ collapsed, preferring the running copy.
 Use a local SQLite backup for reproducible comparisons:
 
 ```sh
-swift run -c release FindYoshiBenchmark /path/to/snapshot.sqlite --migrate --names-only
-swift run -c release FindYoshiBenchmark /path/to/snapshot.sqlite
+swift run -c release TroveBenchmark /path/to/snapshot.sqlite --migrate --names-only
+swift run -c release TroveBenchmark /path/to/snapshot.sqlite
 ```
 
 `--migrate` updates the snapshot schema; omit it for a read-only measurement of an up-to-date index.
@@ -167,12 +165,12 @@ build/model-env/bin/python scripts/prepare-semantic-model.py
 ./scripts/package-app.sh release
 ```
 
-The converter downloads a pinned model revision, validates Core ML output against PyTorch, and includes the model's MIT license. Model weights and private evaluation fixtures stay outside Git. `FINDYOSHI_MODEL_DIR` can select another asset directory for packaging or testing. A build without assets uses the fallback described above.
+The converter downloads a pinned model revision, validates Core ML output against PyTorch, and includes the model's MIT license. Model weights and private evaluation fixtures stay outside Git. `TROVE_MODEL_DIR` (with `FINDYOSHI_MODEL_DIR` supported as a backwards-compatible fallback) can select another asset directory for packaging or testing. A build without assets uses the fallback described above.
 
 To repeat the synthetic retrieval evaluation:
 
 ```sh
-FINDYOSHI_MODEL_DIR="$PWD/build/semantic-model" swift run -c release FindYoshiEmbeddingBenchmark Tests/Fixtures/retrieval-benchmark.json build/retrieval-evaluation.json
+TROVE_MODEL_DIR="$PWD/build/semantic-model" swift run -c release TroveEmbeddingBenchmark Tests/Fixtures/retrieval-benchmark.json build/retrieval-evaluation.json
 ```
 
 The 16-query / 32-passage fixture measured top-1 retrieval at 25% for Apple's sentence embeddings and 87.5% for native BGE (top-5: 75% and 100%). This small synthetic benchmark measures embedding ranking, not end-to-end accuracy across a personal library. Private documents should never be added to the public fixture.

@@ -4,7 +4,7 @@ import FindAnythingCore
 @main struct EmbeddingBenchmark {
     static func main() throws {
         guard CommandLine.arguments.count == 3 else {
-            print("Usage: FindYoshiEmbeddingBenchmark fixture.json output.json (FINDYOSHI_MODEL_DIR selects local model assets)")
+            print("Usage: TroveEmbeddingBenchmark fixture.json output.json (TROVE_MODEL_DIR or FINDYOSHI_MODEL_DIR selects local model assets)")
             return
         }
         let input = try JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[1]))) as! [String: Any]

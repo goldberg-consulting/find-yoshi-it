@@ -2,13 +2,13 @@
 import PackageDescription
 
 let package = Package(
-    name: "FindYoshiIT",
+    name: "Trove",
     platforms: [.macOS(.v14)],
     products: [
         .library(name: "FindAnythingCore", targets: ["FindAnythingCore"]),
-        .executable(name: "FindYoshiIT", targets: ["FindAnythingApp"]),
-        .executable(name: "FindYoshiBenchmark", targets: ["SearchBenchmark"]),
-        .executable(name: "FindYoshiEmbeddingBenchmark", targets: ["EmbeddingBenchmark"])
+        .executable(name: "Trove", targets: ["FindAnythingApp"]),
+        .executable(name: "TroveBenchmark", targets: ["SearchBenchmark"]),
+        .executable(name: "TroveEmbeddingBenchmark", targets: ["EmbeddingBenchmark"])
     ],
     targets: [
         .systemLibrary(name: "CSQLite", pkgConfig: "sqlite3"),
