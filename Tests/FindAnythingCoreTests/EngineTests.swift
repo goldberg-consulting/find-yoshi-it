@@ -355,6 +355,52 @@ final class EngineTests: XCTestCase {
         let redirected = try await engine.search(SearchRequest(query:"outsidemarker",mode:.exact))
         XCTAssertTrue(redirected.isEmpty)
     }
+
+    func testDecoupledPhaseOneDiscoveryFansOutAcrossSourcesBeforeEnrichment() async throws {
+        let dirA = workspace.appendingPathComponent("alpha")
+        let dirB = workspace.appendingPathComponent("beta")
+        let dirC = workspace.appendingPathComponent("gamma")
+        for (dir, file, body) in [
+            (dirA, "alpha-report.md", "Alpha unique body token"),
+            (dirB, "beta-report.md", "Beta unique body token"),
+            (dirC, "gamma-report.md", "Gamma unique body token")
+        ] {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try Data(body.utf8).write(to: dir.appendingPathComponent(file))
+        }
+
+        let engine = try SearchEngine(databaseURL: indexURL)
+        let sA = try await engine.addSource(url: dirA)
+        let sB = try await engine.addSource(url: dirB)
+        let sC = try await engine.addSource(url: dirC)
+
+        // Fan out Phase 1 discovery concurrently across all three sources before Phase 2/3 runs.
+        try await withThrowingTaskGroup(of: Bool.self) { group in
+            for id in [sA.id, sB.id, sC.id] {
+                group.addTask { try await engine.discover(sourceID: id) }
+            }
+            for try await performed in group { XCTAssertTrue(performed) }
+        }
+
+        // All filenames are immediately searchable in RAM while passages have not yet been extracted.
+        var namesReq = SearchRequest(query: "report", mode: .names)
+        namesReq.namesOnly = true
+        let discoveredNames = try await engine.search(namesReq)
+        XCTAssertEqual(Set(discoveredNames.map(\.filename)), ["alpha-report.md", "beta-report.md", "gamma-report.md"])
+        let preStats = try await engine.statistics()
+        XCTAssertEqual(preStats.files, 3)
+        XCTAssertEqual(preStats.passages, 0)
+
+        // Now run Phase 2/3 enrichment and verify passage search becomes available.
+        for id in [sA.id, sB.id, sC.id] {
+            let enriched = try await engine.enrich(sourceID: id)
+            XCTAssertTrue(enriched)
+        }
+        let postStats = try await engine.statistics()
+        XCTAssertEqual(postStats.passages, 3)
+        let contentHit = try await engine.search(SearchRequest(query: "Beta unique body token", mode: .exact))
+        XCTAssertEqual(contentHit.map(\.filename), ["beta-report.md"])
+    }
 }
 
 private actor ScanTestGate {

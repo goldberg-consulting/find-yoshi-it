@@ -3,9 +3,74 @@ import Darwin
 
 extension SearchEngine {
     private var resultColumns: String {
-        "f.*,s.name AS source_name,s.path AS source_path,s.availability,s.offline_content"
+        "f.*,s.name AS source_name,s.path AS source_path,s.kind AS source_kind,s.availability,s.offline_content"
     }
     private var joins: String { "files f JOIN sources s ON s.id=f.source_id" }
+
+    static let visibleVerificationLimit = 20
+    static let maxLiveVerificationChecks = 40
+
+    /// Gate CoreML BGE reranking strictly to semantic-capable modes; keep `.names` and `.exact` fast.
+    static func shouldRerank(_ request: SearchRequest, query: String, hasEmbedding: Bool) -> Bool {
+        !request.namesOnly
+            && (request.mode == .hybrid || request.mode == .semantic)
+            && query.split(separator: " ").count >= 2
+            && hasEmbedding
+    }
+
+    /// Lock-free in-memory filename/path search for shared-hot-index readers.
+    /// Runs completely outside SearchEngine's actor and SQLite locks.
+    public nonisolated func searchNamesFast(_ request: SearchRequest) -> [SearchResult] {
+        var fastRequest = request
+        fastRequest.namesOnly = true
+        let limit = max(1, min(100, fastRequest.limit))
+        let hot = hotIndex.searchFiles(fastRequest)
+        return verifyFastCandidates(hot.candidates, limit: limit)
+    }
+
+    private nonisolated func verifyFastCandidates(_ candidates: [HotCandidate], limit: Int) -> [SearchResult] {
+        guard !candidates.isEmpty, limit > 0 else { return [] }
+        let visibleCap = min(limit, Self.visibleVerificationLimit)
+        var verified: [SearchResult] = []
+        verified.reserveCapacity(min(limit, candidates.count))
+        var liveChecks = 0
+
+        for candidate in candidates {
+            var result = candidate.result
+            if result.availability != .offline && candidate.sourceKind != .network
+                && verified.count < visibleCap && liveChecks < Self.maxLiveVerificationChecks {
+                if !hotIndex.isPathCachedValid(result.path) {
+                    liveChecks += 1
+                    let url = URL(fileURLWithPath: result.path)
+                    if url.resolvingSymlinksInPath().path != url.standardizedFileURL.path {
+                        hotIndex.markFileRevoked(result.fileID)
+                        onAccessRevoked?(result.fileID)
+                        continue
+                    }
+                    if access(result.path, R_OK) != 0 {
+                        if errno == EACCES || errno == EPERM {
+                            hotIndex.markFileRevoked(result.fileID)
+                            onAccessRevoked?(result.fileID)
+                            continue
+                        }
+                        result.isStale = true
+                        result.availability = .offline
+                    } else {
+                        hotIndex.recordPathValid(result.path)
+                    }
+                }
+            }
+            if result.availability == .offline && !result.offlineContentAllowed {
+                if !result.passages.isEmpty && result.matchKind != "Filename match" {
+                    continue
+                }
+                result.passages = []
+            }
+            verified.append(result)
+            if verified.count >= limit { break }
+        }
+        return verified
+    }
 
     public func search(_ request: SearchRequest) throws -> [SearchResult] {
         try Task.checkCancellation()
@@ -13,61 +78,53 @@ extension SearchEngine {
     }
 
     private func retrieve(_ request: SearchRequest) throws -> [SearchResult] {
-        let query = String(request.query.trimmingCharacters(in:.whitespacesAndNewlines).prefix(512))
-        let limit = max(1,min(100,request.limit))
+        let query = String(request.query.trimmingCharacters(in: .whitespacesAndNewlines).prefix(512))
+        let limit = max(1, min(100, request.limit))
+        try syncHotIndexIfNeeded()
+
         if query.isEmpty {
-            let (filters,args) = filter(request)
-            let rows = try database.rows("SELECT \(resultColumns) FROM \(joins) WHERE \(filters) ORDER BY f.mtime DESC LIMIT ?",args+[.integer(Int64(limit * 2))])
-            let candidates = rows.compactMap(buildCandidate)
-            return try verifyAndHydrate(candidates, includePreview: true, limit: limit)
+            let hot = hotIndex.searchFiles(request)
+            return try verifyAndHydrate(hot.candidates, includePreview: !request.namesOnly, limit: limit)
         }
-        // Retrieve documents and other files independently so neither category's SQL limit
-        // can starve exact or strong matches from the other, then rank across tiers.
-        if request.category == .all {
-            var documents = request
-            documents.category = .documents
-            documents.limit = limit
-            var other = request
-            other.category = .other
-            other.limit = limit
-            let docResults = try retrieve(documents)
-            let otherResults = try retrieve(other)
-            let combined = (docResults + otherResults).sorted { lhs, rhs in
-                let lt = lhs.searchTier(query)
-                let rt = rhs.searchTier(query)
-                if lt != rt { return lt < rt }
-                if abs(lhs.score - rhs.score) > 0.0000001 { return lhs.score > rhs.score }
-                return lhs.fileID < rhs.fileID
-            }
-            return Array(combined.prefix(limit))
+
+        // Fast path: names-only queries run entirely against the in-memory hot metadata index (sub-5ms, zero SQL).
+        if request.namesOnly && request.mode != .semantic {
+            let hot = hotIndex.searchFiles(request)
+            return try verifyAndHydrate(hot.candidates, includePreview: false, limit: limit)
         }
-        let (filters,args) = filter(request)
-        var matches: [Int64:SearchResult] = [:]
-        var channelScores: [Int64:[String:Double]] = [:]
+
+        var matches: [Int64: SearchResult] = [:]
+        var sourceKinds: [Int64: SourceKind] = [:]
+        var channelScores: [Int64: [String: Double]] = [:]
         var partialNameHits = Set<Int64>()
         var contentMatchedIDs = Set<Int64>()
 
-        func merge(_ value: SearchResult, score: Double, kind: String, promotesName: Bool = false) {
+        func merge(_ value: SearchResult, sourceKind: SourceKind, score: Double, kind: String, promotesName: Bool = false) {
             var value = value
             value.nameMatched = promotesName
+            sourceKinds[value.fileID] = sourceKind
             let previousContribution = channelScores[value.fileID]?[kind] ?? 0
-            let contribution = max(previousContribution,score)
-            channelScores[value.fileID,default:[:]][kind] = contribution
+            let contribution = max(previousContribution, score)
+            channelScores[value.fileID, default: [:]][kind] = contribution
             value.score = contribution
             value.matchKind = kind
             if var old = matches[value.fileID] {
                 // Repeated passages in a long file do not drown out a strong match in a short file.
                 old.nameMatched = old.nameMatched || promotesName
-                old.score += contribution-previousContribution
+                old.score += contribution - previousContribution
                 let preferMatchedPassage = kind == "Text match" || (kind == "Meaning match" && channelScores[value.fileID]?["Text match"] == nil)
                 if preferMatchedPassage && score > previousContribution {
-                    old.passages = Array((value.passages + old.passages.filter { oldPassage in !value.passages.contains(where:{$0.id == oldPassage.id}) }).prefix(3))
+                    old.passages = Array((value.passages + old.passages.filter { oldPassage in !value.passages.contains(where: { $0.id == oldPassage.id }) }).prefix(3))
                 } else {
-                    for passage in value.passages where !old.passages.contains(where:{$0.id == passage.id}) && old.passages.count < 3 { old.passages.append(passage) }
+                    for passage in value.passages where !old.passages.contains(where: { $0.id == passage.id }) && old.passages.count < 3 {
+                        old.passages.append(passage)
+                    }
                 }
                 if old.matchKind != kind { old.matchKind = "Hybrid match" }
                 matches[value.fileID] = old
-            } else { matches[value.fileID] = value }
+            } else {
+                matches[value.fileID] = value
+            }
         }
 
         let contentRequest = request
@@ -76,91 +133,47 @@ extension SearchEngine {
         let isMultiWord = canExpand && plan.groups.count > 1
 
         if request.mode != .semantic {
-            let expression = canExpand ? plan.expression() : lexicalExpression(query,phrase:request.mode == .exact)
-            if !expression.isEmpty {
-                let explicitPath = query.contains("/") || SearchPresentation.dependencyDirectories.contains { SearchPresentation.explicitlyRequests($0, query: query) }
-                if isMultiWord {
-                    // Multi-word queries require all terms (AND) on filename before promoting to nameMatched tier.
-                    let allTermsPrefix = plan.expression(allTerms: true, prefix: true)
-                    let strongNameExpression = "name : (" + allTermsPrefix + ")"
-                    let strongNames = try database.rows("SELECT \(resultColumns) FROM file_fts JOIN files f ON f.id=file_fts.rowid JOIN sources s ON s.id=f.source_id WHERE file_fts MATCH ? AND \(filters) ORDER BY bm25(file_fts, 10.0, 2.0) LIMIT 180",[.text(strongNameExpression)]+args)
-                    for (rank,row) in strongNames.enumerated() {
-                        if let value = buildCandidate(row) {
-                            merge(value, score: 0.10 + 3.0 / Double(60 + rank), kind: "Filename match", promotesName: true)
-                        }
-                    }
-                    // Include relative_path with lower BM25 weight so folder names + filename together can cover all terms.
-                    let pathAndMatches = try database.rows("SELECT \(resultColumns) FROM file_fts JOIN files f ON f.id=file_fts.rowid JOIN sources s ON s.id=f.source_id WHERE file_fts MATCH ? AND \(filters) ORDER BY bm25(file_fts, 10.0, 2.0) LIMIT 180",[.text(allTermsPrefix)]+args)
-                    for (rank,row) in pathAndMatches.enumerated() {
-                        if let value = buildCandidate(row) {
-                            merge(value, score: 0.07 + 2.0 / Double(60 + rank), kind: explicitPath ? "Filename match" : "Path match", promotesName: explicitPath)
-                        }
-                    }
-                    // Partial multi-word filename/path hits contribute modestly without jumping ahead of full-body AND matches.
-                    let partialTermsPrefix = plan.expression(allTerms: false, prefix: true)
-                    let partialNames = try database.rows("SELECT \(resultColumns) FROM file_fts JOIN files f ON f.id=file_fts.rowid JOIN sources s ON s.id=f.source_id WHERE file_fts MATCH ? AND \(filters) ORDER BY bm25(file_fts, 10.0, 2.0) LIMIT 180",[.text(partialTermsPrefix)]+args)
-                    for (rank,row) in partialNames.enumerated() {
-                        if let value = buildCandidate(row) {
-                            if filenameMatchesAnyTerm(value.filename, groups: plan.groups) {
-                                partialNameHits.insert(value.fileID)
-                            }
-                            merge(value, score: 1.2 / Double(60 + rank), kind: "Filename match", promotesName: false)
-                        }
-                    }
-                } else {
-                    let nameTerms = canExpand ? plan.expression(prefix: true) : lexicalExpression(query, phrase: request.mode == .exact, prefix: request.mode != .exact)
-                    if !explicitPath {
-                        let nameOnlyExpression = "name : (" + nameTerms + ")"
-                        let names = try database.rows("SELECT \(resultColumns) FROM file_fts JOIN files f ON f.id=file_fts.rowid JOIN sources s ON s.id=f.source_id WHERE file_fts MATCH ? AND \(filters) ORDER BY bm25(file_fts, 10.0, 2.0) LIMIT 180",[.text(nameOnlyExpression)]+args)
-                        for (rank,row) in names.enumerated() {
-                            if let value = buildCandidate(row) {
-                                merge(value, score: 0.10 + 3.0 / Double(60 + rank), kind: "Filename match", promotesName: true)
-                            }
-                        }
-                        // Also allow folder names in relative_path to help match, with lower BM25 weight and without promoting to filename tier.
-                        let pathMatches = try database.rows("SELECT \(resultColumns) FROM file_fts JOIN files f ON f.id=file_fts.rowid JOIN sources s ON s.id=f.source_id WHERE file_fts MATCH ? AND \(filters) ORDER BY bm25(file_fts, 10.0, 2.0) LIMIT 180",[.text(nameTerms)]+args)
-                        for (rank,row) in pathMatches.enumerated() {
-                            if let value = buildCandidate(row) {
-                                merge(value, score: 0.04 + 1.5 / Double(60 + rank), kind: "Path match", promotesName: false)
-                            }
-                        }
+            // Pull unstarved filename & path candidates across all categories in one in-memory pass (< 2ms).
+            let hot = hotIndex.searchFiles(request)
+            partialNameHits = hot.partialNameHitIDs
+            for item in hot.candidates {
+                merge(
+                    item.result,
+                    sourceKind: item.sourceKind,
+                    score: item.result.score,
+                    kind: item.result.matchKind,
+                    promotesName: item.result.nameMatched
+                )
+            }
+
+            let expression = canExpand ? plan.expression() : lexicalExpression(query, phrase: request.mode == .exact)
+            if !expression.isEmpty && !request.namesOnly {
+                let (contentFilters, contentArgs) = filter(contentRequest)
+                // Cover all meaningful concepts first, then add a broader partial-match pool with a clear score gap.
+                let expressions = isMultiWord ? [plan.expression(allTerms: true), expression] : [expression]
+                let perCategoryLimit = Int64(max(limit * 3, 180))
+                for (channel, candidateExpression) in expressions.enumerated() {
+                    let passages: [SQLRow]
+                    if request.category == .all {
+                        // Single-pass query partitioned by is_document so neither documents nor other files can starve each other.
+                        passages = try database.rows("""
+                            WITH matched AS MATERIALIZED (
+                                SELECT p.id,p.content_id,bm25(passage_fts) AS relevance
+                                FROM passage_fts JOIN passages p ON p.id=passage_fts.rowid
+                                WHERE passage_fts MATCH ? AND EXISTS(SELECT 1 FROM \(joins) WHERE f.content_id=p.content_id AND \(contentFilters) AND (s.availability<>'offline' OR s.offline_content=1))
+                            ), representatives AS (
+                                SELECT *,ROW_NUMBER() OVER(PARTITION BY content_id ORDER BY relevance,id) AS passage_rank FROM matched
+                            ), joined AS (
+                                SELECT \(resultColumns),p.id AS p_id,p.text AS p_text,p.location AS p_location,p.page AS p_page,p.line AS p_line,p.sheet AS p_sheet,p.cell AS p_cell,
+                                       ranked.relevance AS relevance,
+                                       ROW_NUMBER() OVER(PARTITION BY f.is_document ORDER BY ranked.relevance,f.id) AS category_rank
+                                FROM representatives ranked JOIN passages p ON p.id=ranked.id JOIN files f ON f.content_id=p.content_id JOIN sources s ON s.id=f.source_id
+                                WHERE ranked.passage_rank=1 AND \(contentFilters) AND (s.availability<>'offline' OR s.offline_content=1)
+                            )
+                            SELECT * FROM joined WHERE category_rank<=? ORDER BY relevance,id
+                            """, [.text(candidateExpression)] + contentArgs + contentArgs + [.integer(perCategoryLimit)])
                     } else {
-                        let names = try database.rows("SELECT \(resultColumns) FROM file_fts JOIN files f ON f.id=file_fts.rowid JOIN sources s ON s.id=f.source_id WHERE file_fts MATCH ? AND \(filters) ORDER BY bm25(file_fts, 10.0, 2.0) LIMIT 180",[.text(nameTerms)]+args)
-                        for (rank,row) in names.enumerated() {
-                            if let value = buildCandidate(row) {
-                                merge(value, score: 0.10 + 3.0 / Double(60 + rank), kind: "Filename match", promotesName: true)
-                            }
-                        }
-                    }
-                }
-                // Literal substring paths and identifiers retain their punctuation, independent of FTS tokenization.
-                let literal = unquoted(query).lowercased()
-                let pathCondition = !explicitPath ? "0" : "instr(lower(f.relative_path),?)>0"
-                let literalArguments: [SQLValue] = [.text(literal)] + (!explicitPath ? [] : [.text(literal)]) + [.text(literal)]
-                let exactNames: [SQLRow]
-                if !explicitPath {
-                    if literal.count >= 3 {
-                        let grams = "\"" + literal.replacingOccurrences(of: "\"", with: "\"\"") + "\""
-                        exactNames = try database.rows("SELECT \(resultColumns) FROM file_name_grams JOIN files f ON f.id=file_name_grams.rowid JOIN sources s ON s.id=f.source_id WHERE file_name_grams MATCH ? AND \(filters) ORDER BY CASE WHEN lower(f.name)=? THEN 0 ELSE 1 END,f.mtime DESC LIMIT 100", [.text(grams)] + args + [.text(literal)])
-                    } else {
-                        exactNames = try database.rows("SELECT \(resultColumns) FROM \(joins) WHERE lower(f.name)>=? AND lower(f.name)<? AND \(filters) ORDER BY lower(f.name) LIMIT 100", [.text(literal), .text(literal + "􏿿")] + args)
-                    }
-                } else {
-                    exactNames = try database.rows("SELECT \(resultColumns) FROM \(joins) WHERE \(filters) AND (instr(lower(f.name),?)>0 OR \(pathCondition)) ORDER BY CASE WHEN lower(f.name)=? THEN 0 ELSE 1 END,f.mtime DESC LIMIT 100",args+literalArguments)
-                }
-                for (rank,row) in exactNames.enumerated() {
-                    if let value = buildCandidate(row) {
-                        let isExactName = value.filename.lowercased() == literal
-                        let bonus = isExactName ? 0.16 + 2.0 / Double(60 + rank) : 0.08 + 1.5 / Double(60 + rank)
-                        merge(value, score: bonus, kind: "Filename match", promotesName: true)
-                    }
-                }
-                if !request.namesOnly {
-                    let (contentFilters, contentArgs) = filter(contentRequest)
-                    // Cover all meaningful concepts first, then add a broader partial-match pool with a clear score gap.
-                    let expressions = isMultiWord ? [plan.expression(allTerms: true), expression] : [expression]
-                    for (channel, candidateExpression) in expressions.enumerated() {
-                        let passages = try database.rows("""
+                        passages = try database.rows("""
                             WITH matched AS MATERIALIZED (
                                 SELECT p.id,p.content_id,bm25(passage_fts) AS relevance
                                 FROM passage_fts JOIN passages p ON p.id=passage_fts.rowid
@@ -172,21 +185,22 @@ extension SearchEngine {
                             FROM representatives ranked JOIN passages p ON p.id=ranked.id JOIN files f ON f.content_id=p.content_id JOIN sources s ON s.id=f.source_id
                             WHERE ranked.passage_rank=1 AND \(contentFilters) AND (s.availability<>'offline' OR s.offline_content=1)
                             ORDER BY ranked.relevance,f.id LIMIT 360
-                            """,[.text(candidateExpression)]+contentArgs+contentArgs)
-                        for (rank,row) in passages.enumerated() {
-                            if let value = buildCandidate(row) {
-                                contentMatchedIDs.insert(value.fileID)
-                                // Widen AND vs OR gap so all-term matches clearly beat single-term partial matches.
-                                let score = channel == 0
-                                    ? 0.06 + 3.0 / Double(60 + rank)
-                                    : 1.5 / Double(60 + rank)
-                                merge(value, score: score, kind: "Text match", promotesName: false)
-                            }
+                            """, [.text(candidateExpression)] + contentArgs + contentArgs)
+                    }
+                    for (rank, row) in passages.enumerated() {
+                        if let candidate = buildCandidate(row) {
+                            contentMatchedIDs.insert(candidate.result.fileID)
+                            // Widen AND vs OR gap so all-term matches clearly beat single-term partial matches.
+                            let score = channel == 0
+                                ? 0.06 + 3.0 / Double(60 + rank)
+                                : 1.5 / Double(60 + rank)
+                            merge(candidate.result, sourceKind: candidate.sourceKind, score: score, kind: "Text match", promotesName: false)
                         }
                     }
                 }
             }
         }
+
         // Promote multi-word candidates whose filename + matched passage together cover all query concepts.
         if isMultiWord {
             for fileID in partialNameHits where contentMatchedIDs.contains(fileID) {
@@ -200,21 +214,27 @@ extension SearchEngine {
                 }
             }
         }
+
         if !request.namesOnly && (request.mode == .hybrid || request.mode == .semantic), let vector = encoder.encode(query) {
-            for (rank,entry) in try semanticCandidates(vector,request:contentRequest).enumerated() {
-                var value = entry.0
+            for (rank, entry) in try semanticCandidates(vector, request: contentRequest).enumerated() {
+                var value = entry.0.result
                 value.score = entry.1
-                merge(value,score:1.3/Double(60+rank),kind:"Meaning match",promotesName:false)
+                merge(value, sourceKind: entry.0.sourceKind, score: 1.3 / Double(60 + rank), kind: "Meaning match", promotesName: false)
             }
         }
-        let rankedCandidates = matches.values.sorted {
-            if $0.nameMatched != $1.nameMatched { return $0.nameMatched }
-            if abs($0.score-$1.score) > 0.0000001 { return $0.score > $1.score }
-            return $0.fileID < $1.fileID
+
+        let rankedCandidates: [HotCandidate] = matches.values.sorted { lhs, rhs in
+            let lt = lhs.searchTier(query)
+            let rt = rhs.searchTier(query)
+            if lt != rt { return lt < rt }
+            if abs(lhs.score - rhs.score) > 0.0000001 { return lhs.score > rhs.score }
+            return lhs.fileID < rhs.fileID
+        }.map { result in
+            HotCandidate(result: result, sourceKind: sourceKinds[result.fileID] ?? hotIndex.sourceKind(for: result.sourceID) ?? .local)
         }
-        let shouldRerank = !request.namesOnly && request.mode != .exact && query.split(separator: " ").count >= 2 && retrievalEmbedding != nil
+
+        let shouldRerank = Self.shouldRerank(request, query: query, hasEmbedding: retrievalEmbedding != nil)
         let targetCount = shouldRerank ? max(limit * 2, 40) : limit
-        // Defer symlink/access filesystem checks and preview SQL until after ranking top candidates.
         let verified = try verifyAndHydrate(rankedCandidates, includePreview: !request.namesOnly, limit: targetCount)
         if shouldRerank {
             return Array(try rerank(verified, query: query).prefix(limit))
@@ -223,14 +243,15 @@ extension SearchEngine {
     }
 
     public func preview(fileID: Int64, matchingPassageID: Int64? = nil) throws -> [Passage] {
-        guard let row = try database.rows("SELECT \(resultColumns) FROM \(joins) WHERE f.id=? AND f.status<>'denied'",[.integer(fileID)]).first,
+        guard let row = try database.rows("SELECT \(resultColumns) FROM \(joins) WHERE f.id=? AND f.status<>'denied'", [.integer(fileID)]).first,
               let candidate = buildCandidate(row),
-              let result = try verifyCandidate(candidate), result.availability != .offline || result.offlineContentAllowed else { return [] }
+              let result = try verifyCandidate(candidate.result, sourceKind: candidate.sourceKind, bypassCache: true),
+              result.availability != .offline || result.offlineContentAllowed else { return [] }
         var firstOrdinal: Int64 = 0
-        if let matchingPassageID, let match = try database.rows("SELECT p.ordinal FROM passages p JOIN files f ON f.content_id=p.content_id WHERE f.id=? AND p.id=?",[.integer(fileID),.integer(matchingPassageID)]).first {
-            firstOrdinal = max(0,match.int("ordinal")-30)
+        if let matchingPassageID, let match = try database.rows("SELECT p.ordinal FROM passages p JOIN files f ON f.content_id=p.content_id WHERE f.id=? AND p.id=?", [.integer(fileID), .integer(matchingPassageID)]).first {
+            firstOrdinal = max(0, match.int("ordinal") - 30)
         }
-        return try database.rows("SELECT p.* FROM passages p JOIN files f ON f.content_id=p.content_id WHERE f.id=? AND p.ordinal>=? ORDER BY p.ordinal LIMIT 300",[.integer(fileID),.integer(firstOrdinal)]).map(passage)
+        return try database.rows("SELECT p.* FROM passages p JOIN files f ON f.content_id=p.content_id WHERE f.id=? AND p.ordinal>=? ORDER BY p.ordinal LIMIT 300", [.integer(fileID), .integer(firstOrdinal)]).map(passage)
     }
 
     public func related(fileID: Int64) throws -> [SearchResult] {
@@ -239,21 +260,25 @@ extension SearchEngine {
 
     private func retrieveRelated(fileID: Int64) throws -> [SearchResult] {
         guard encoder.isAvailable,
-              let row = try database.rows("SELECT \(resultColumns) FROM \(joins) WHERE f.id=? AND f.status<>'denied'",[.integer(fileID)]).first,
+              let row = try database.rows("SELECT \(resultColumns) FROM \(joins) WHERE f.id=? AND f.status<>'denied'", [.integer(fileID)]).first,
               let candidate = buildCandidate(row),
-              let value = try verifyCandidate(candidate), value.availability != .offline || value.offlineContentAllowed,
-              let vectorRow = try database.rows("SELECT v.vector FROM vectors v JOIN passages p ON p.id=v.passage_id JOIN files f ON f.content_id=p.content_id WHERE f.id=? AND v.model=? ORDER BY p.ordinal LIMIT 1",[.integer(fileID),.text(encoder.modelID)]).first,
+              let value = try verifyCandidate(candidate.result, sourceKind: candidate.sourceKind, bypassCache: true),
+              value.availability != .offline || value.offlineContentAllowed,
+              let vectorRow = try database.rows("SELECT v.vector FROM vectors v JOIN passages p ON p.id=v.passage_id JOIN files f ON f.content_id=p.content_id WHERE f.id=? AND v.model=? ORDER BY p.ordinal LIMIT 1", [.integer(fileID), .text(encoder.modelID)]).first,
               let blob = vectorRow.data("vector") else { return [] }
         var seen = Set<Int64>()
-        let candidates = try semanticCandidates(SemanticEncoder.unpack(blob),request:SearchRequest(query:"",limit:6)).compactMap { entry -> SearchResult? in
-            guard entry.0.fileID != fileID, seen.insert(entry.0.fileID).inserted else { return nil }
-            var result = entry.0; result.matchKind = "Related by meaning"; result.score = entry.1; return result
+        let candidates = try semanticCandidates(SemanticEncoder.unpack(blob), request: SearchRequest(query: "", limit: 6)).compactMap { entry -> HotCandidate? in
+            guard entry.0.result.fileID != fileID, seen.insert(entry.0.result.fileID).inserted else { return nil }
+            var result = entry.0.result
+            result.matchKind = "Related by meaning"
+            result.score = entry.1
+            return HotCandidate(result: result, sourceKind: entry.0.sourceKind)
         }
         return try verifyAndHydrate(candidates, includePreview: false, limit: 6)
     }
 
-    private func semanticCandidates(_ vector: [Float], request: SearchRequest) throws -> [(SearchResult,Double)] {
-        let (filters,args) = filter(request)
+    private func semanticCandidates(_ vector: [Float], request: SearchRequest) throws -> [(HotCandidate, Double)] {
+        let (filters, args) = filter(request)
         let ranked = try database.exactVectorCandidates("""
             SELECT v.passage_id,p.content_id,v.vector
             FROM (SELECT DISTINCT f.content_id FROM \(joins) WHERE f.content_id IS NOT NULL AND \(filters) AND (s.availability<>'offline' OR s.offline_content=1)) eligible
@@ -270,33 +295,32 @@ extension SearchEngine {
             FROM passages p JOIN files f ON f.content_id=p.content_id JOIN sources s ON s.id=f.source_id
             WHERE p.id IN (\(placeholders)) AND \(filters) AND (s.availability<>'offline' OR s.offline_content=1)
             """, idArgs + args)
-        var output: [(SearchResult,Double)] = []
+        var output: [(HotCandidate, Double)] = []
         output.reserveCapacity(rows.count)
         for row in rows {
-            if let result = buildCandidate(row), let cosine = scoreByPassageID[row.int("p_id")] {
-                output.append((result, cosine))
+            if let candidate = buildCandidate(row), let cosine = scoreByPassageID[row.int("p_id")] {
+                output.append((candidate, cosine))
             }
         }
-        return output.sorted { $0.1 == $1.1 ? $0.0.fileID < $1.0.fileID : $0.1 > $1.1 }
+        return output.sorted { $0.1 == $1.1 ? $0.0.result.fileID < $1.0.result.fileID : $0.1 > $1.1 }
     }
 
-    private func filter(_ request: SearchRequest) -> (String,[SQLValue]) {
+    private func filter(_ request: SearchRequest) -> (String, [SQLValue]) {
         var clauses = ["f.status<>'denied'"]
         var arguments: [SQLValue] = []
-        let extensions = SearchPresentation.documentExtensions.sorted()
-        let placeholders = extensions.map { _ in "?" }.joined(separator: ",")
-        if request.category != .all {
-            clauses.append("lower(f.ext) \(request.category == .documents ? "IN" : "NOT IN") (\(placeholders))")
-            arguments += extensions.map(SQLValue.text)
+        switch request.category {
+        case .all: break
+        case .documents: clauses.append("f.is_document=1")
+        case .other: clauses.append("f.is_document=0")
         }
         let query = request.query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let exactFilename = unquoted(query)
         for component in SearchPresentation.dependencyDirectories where !SearchPresentation.explicitlyRequests(component, query: query) {
-            clauses.append("(instr('/' || lower(s.path || '/' || f.relative_path) || '/', ?)=0 OR lower(f.name)=?)")
+            clauses.append("(instr('/' || lower(f.relative_path) || '/', ?)=0 OR lower(f.name)=?)")
             arguments += [.text("/" + component + "/"), .text(exactFilename)]
         }
         if !SearchPresentation.explicitlyRequests(".node", query: query) {
-            clauses.append("(lower(f.ext)<>'node' OR lower(f.name)=?)")
+            clauses.append("(f.ext<>'node' OR lower(f.name)=?)")
             arguments.append(.text(exactFilename))
         }
         for prefix in ["/.nofollow/", "/.resolve/", "/System/", "/Library/", "/Applications/"] where !query.contains(prefix.lowercased()) {
@@ -314,38 +338,27 @@ extension SearchEngine {
         if let id = request.sourceID { clauses.append("f.source_id=?"); arguments.append(.text(id)) }
         if let ext = request.fileExtension, !ext.isEmpty { clauses.append("f.ext=?"); arguments.append(.text(ext.lowercased())) }
         if let after = request.modifiedAfter { clauses.append("f.mtime>=?"); arguments.append(.real(after.timeIntervalSince1970)) }
-        return (clauses.joined(separator:" AND "),arguments)
+        return (clauses.joined(separator: " AND "), arguments)
     }
 
     func lexicalExpression(_ value: String, phrase: Bool, prefix: Bool = false) -> String {
         let phrase = phrase || (value.count >= 2 && value.first == "\"" && value.last == "\"")
         let value = unquoted(value)
-        guard value.contains(where:{$0.isLetter || $0.isNumber}) else { return "" }
-        if phrase { return "\""+value.replacingOccurrences(of:"\"",with:"\"\"")+"\"" }
+        guard value.contains(where: { $0.isLetter || $0.isNumber }) else { return "" }
+        if phrase { return "\"" + value.replacingOccurrences(of: "\"", with: "\"\"") + "\"" }
         // Quoted phrases stay together; user input is data, never executable FTS syntax.
-        let regex = try! NSRegularExpression(pattern:"\"([^\"]+)\"|([^\\s]+)")
+        let regex = try! NSRegularExpression(pattern: "\"([^\"]+)\"|([^\\s]+)")
         let ns = value as NSString
-        return regex.matches(in:value,range:NSRange(location:0,length:ns.length)).prefix(24).compactMap { match -> String? in
-            let token = ns.substring(with:match.range(at:match.range(at:1).location == NSNotFound ? 2:1))
-            guard token.contains(where:{$0.isLetter || $0.isNumber}) else { return nil }
-            return "\""+token.replacingOccurrences(of:"\"",with:"\"\"")+"\"" + (prefix ? "*" : "")
-        }.joined(separator:" OR ")
+        return regex.matches(in: value, range: NSRange(location: 0, length: ns.length)).prefix(24).compactMap { match -> String? in
+            let token = ns.substring(with: match.range(at: match.range(at: 1).location == NSNotFound ? 2 : 1))
+            guard token.contains(where: { $0.isLetter || $0.isNumber }) else { return nil }
+            return "\"" + token.replacingOccurrences(of: "\"", with: "\"\"") + "\"" + (prefix ? "*" : "")
+        }.joined(separator: " OR ")
     }
 
     private func unquoted(_ value: String) -> String {
         if value.count >= 2, value.first == "\"", value.last == "\"" { return String(value.dropFirst().dropLast()) }
         return value
-    }
-
-    private func filenameMatchesAnyTerm(_ filename: String, groups: [[String]]) -> Bool {
-        let lowered = filename.lowercased()
-        let tokens = lowered.split { !$0.isLetter && !$0.isNumber }.map(String.init)
-        return groups.contains { group in
-            group.contains { term in
-                let stem = term.count > 4 ? String(term.prefix(term.count - 1)) : term
-                return tokens.contains { $0.hasPrefix(term) || (stem.count >= 3 && $0.hasPrefix(stem)) }
-            }
-        }
     }
 
     private func coversAllTermGroups(_ text: String, groups: [[String]]) -> Bool {
@@ -360,41 +373,88 @@ extension SearchEngine {
         }
     }
 
-    private func buildCandidate(_ row: SQLRow) -> SearchResult? {
+    private func buildCandidate(_ row: SQLRow) -> HotCandidate? {
         let fileID = row.int("id")
+        let indexedAt = row.date("indexed_at")
         if let revokedAt = revokedFiles[fileID] {
-            guard let indexedAt = row.date("indexed_at"), indexedAt > revokedAt else { return nil }
+            guard let indexedAt, indexedAt > revokedAt else { return nil }
             revokedFiles.removeValue(forKey: fileID)
         }
-        let path = URL(fileURLWithPath:row.string("source_path"),isDirectory:true).appendingPathComponent(row.string("relative_path")).path
-        let availability = SourceAvailability(rawValue:row.string("availability")) ?? .offline
-        let stale = row.date("indexed_mtime").map { abs($0.timeIntervalSince1970-row.double("mtime")) > 0.000001 } ?? false
+        if hotIndex.isFileRevoked(fileID, indexedAt: indexedAt) { return nil }
+        let path = URL(fileURLWithPath: row.string("source_path"), isDirectory: true).appendingPathComponent(row.string("relative_path")).path
+        let availability = SourceAvailability(rawValue: row.string("availability")) ?? .offline
+        let sourceKind = SourceKind(rawValue: row.string("source_kind")) ?? .local
+        let stale = row.date("indexed_mtime").map { abs($0.timeIntervalSince1970 - row.double("mtime")) > 0.000001 } ?? false
         let offlineAllowed = row.int("offline_content") != 0
         if availability == .offline && !offlineAllowed && row.optionalInt("p_id") != nil { return nil }
         var passages: [Passage] = []
         if (availability != .offline || offlineAllowed), row.optionalInt("p_id") != nil {
-            passages = [Passage(id:row.int("p_id"),text:row.string("p_text"),location:row.string("p_location"),page:row.optionalInt("p_page"),line:row.optionalInt("p_line"),sheet:row.optionalString("p_sheet"),cell:row.optionalString("p_cell"))]
+            passages = [Passage(id: row.int("p_id"), text: row.string("p_text"), location: row.string("p_location"), page: row.optionalInt("p_page"), line: row.optionalInt("p_line"), sheet: row.optionalString("p_sheet"), cell: row.optionalString("p_cell"))]
         }
-        return SearchResult(fileID:fileID,sourceID:row.string("source_id"),sourceName:row.string("source_name"),filename:row.string("name"),path:path,fileExtension:row.string("ext"),modifiedAt:Date(timeIntervalSince1970:row.double("mtime")),indexedAt:row.date("indexed_at"),availability:availability,status:ContentStatus(rawValue:row.string("status")) ?? .failed,detail:row.optionalString("detail"),passages:passages,offlineContentAllowed:offlineAllowed).withStale(stale)
+        let result = SearchResult(
+            fileID: fileID,
+            sourceID: row.string("source_id"),
+            sourceName: row.string("source_name"),
+            filename: row.string("name"),
+            path: path,
+            fileExtension: row.string("ext"),
+            modifiedAt: Date(timeIntervalSince1970: row.double("mtime")),
+            indexedAt: indexedAt,
+            availability: availability,
+            status: ContentStatus(rawValue: row.string("status")) ?? .failed,
+            detail: row.optionalString("detail"),
+            passages: passages,
+            offlineContentAllowed: offlineAllowed
+        ).withStale(stale)
+        return HotCandidate(result: result, sourceKind: sourceKind)
     }
 
-    private func verifyCandidate(_ candidate: SearchResult) throws -> SearchResult? {
+    private func verifyCandidate(
+        _ candidate: SearchResult,
+        sourceKind: SourceKind,
+        bypassCache: Bool = false
+    ) throws -> SearchResult? {
         var result = candidate
-        if result.availability != .offline {
-            let url = URL(fileURLWithPath: result.path)
-            if url.resolvingSymlinksInPath().path != url.standardizedFileURL.path {
-                if !database.readOnly { try revokeFile(result.fileID) } else { revokedFiles[result.fileID] = Date(); onAccessRevoked?(result.fileID) }
-                return nil
-            }
-            if access(result.path, R_OK) != 0 {
-                if errno == EACCES || errno == EPERM {
-                    if !database.readOnly { try revokeFile(result.fileID) } else { revokedFiles[result.fileID] = Date(); onAccessRevoked?(result.fileID) }
+        // Skip synchronous realpath/access syscalls on NAS mounts during search to avoid network stalls;
+        // preview/open still verify directly when bypassCache is true.
+        let shouldCheckFS = result.availability != .offline && (bypassCache || sourceKind != .network)
+        if shouldCheckFS {
+            let cachedOK = !bypassCache && hotIndex.isPathCachedValid(result.path)
+            if !cachedOK {
+                let url = URL(fileURLWithPath: result.path)
+                if url.resolvingSymlinksInPath().path != url.standardizedFileURL.path {
+                    if !database.readOnly {
+                        try revokeFile(result.fileID)
+                    } else {
+                        revokedFiles[result.fileID] = Date()
+                        hotIndex.markFileRevoked(result.fileID)
+                        onAccessRevoked?(result.fileID)
+                    }
                     return nil
                 }
-                result.isStale = true
-                result.availability = .offline
+                if access(result.path, R_OK) != 0 {
+                    if errno == EACCES || errno == EPERM {
+                        if !database.readOnly {
+                            try revokeFile(result.fileID)
+                        } else {
+                            revokedFiles[result.fileID] = Date()
+                            hotIndex.markFileRevoked(result.fileID)
+                            onAccessRevoked?(result.fileID)
+                        }
+                        return nil
+                    }
+                    result.isStale = true
+                    result.availability = .offline
+                } else {
+                    hotIndex.recordPathValid(result.path)
+                }
             }
         }
+        return applyOfflinePolicy(result)
+    }
+
+    private func applyOfflinePolicy(_ candidate: SearchResult) -> SearchResult? {
+        var result = candidate
         if result.availability == .offline && !result.offlineContentAllowed {
             if !result.passages.isEmpty && result.matchKind != "Filename match" {
                 return nil
@@ -404,17 +464,30 @@ extension SearchEngine {
         return result
     }
 
-    private func verifyAndHydrate(_ candidates: [SearchResult], includePreview: Bool, limit: Int) throws -> [SearchResult] {
+    private func verifyAndHydrate(_ candidates: [HotCandidate], includePreview: Bool, limit: Int) throws -> [SearchResult] {
         guard !candidates.isEmpty, limit > 0 else { return [] }
-        let inspectCap = max(limit * 2, 40)
+        let visibleCap = min(limit, Self.visibleVerificationLimit)
         var verified: [SearchResult] = []
         verified.reserveCapacity(min(limit, candidates.count))
-        for candidate in candidates.prefix(inspectCap) {
-            if let valid = try verifyCandidate(candidate) {
+        var liveChecks = 0
+
+        for candidate in candidates {
+            let shouldVerifyLive = candidate.result.availability != .offline
+                && candidate.sourceKind != .network
+                && verified.count < visibleCap
+                && liveChecks < Self.maxLiveVerificationChecks
+            if shouldVerifyLive {
+                let wasCached = hotIndex.isPathCachedValid(candidate.result.path)
+                if !wasCached { liveChecks += 1 }
+                if let valid = try verifyCandidate(candidate.result, sourceKind: candidate.sourceKind, bypassCache: false) {
+                    verified.append(valid)
+                }
+            } else if let valid = applyOfflinePolicy(candidate.result) {
                 verified.append(valid)
-                if verified.count >= limit { break }
             }
+            if verified.count >= limit { break }
         }
+
         if includePreview {
             let needingPreview = verified.indices.filter {
                 verified[$0].passages.isEmpty && (verified[$0].availability != .offline || verified[$0].offlineContentAllowed)
@@ -446,7 +519,7 @@ extension SearchEngine {
     }
 
     private func passage(_ row: SQLRow) -> Passage {
-        Passage(id:row.int("id"),text:row.string("text"),location:row.string("location"),page:row.optionalInt("page"),line:row.optionalInt("line"),sheet:row.optionalString("sheet"),cell:row.optionalString("cell"))
+        Passage(id: row.int("id"), text: row.string("text"), location: row.string("location"), page: row.optionalInt("page"), line: row.optionalInt("line"), sheet: row.optionalString("sheet"), cell: row.optionalString("cell"))
     }
 }
 

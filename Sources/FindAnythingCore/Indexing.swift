@@ -28,8 +28,87 @@ private enum ExtractionOutcome: Sendable {
     case failed(Error)
 }
 
+private struct DirectoryListResult: Sendable {
+    let relative: String
+    let url: URL
+    let outcome: Result<[DirectoryEntry], Error>
+}
+
+private struct ExistingFileInfo {
+    let id: Int64
+    let size: Int64
+    let mtime: Double
+    let ctime: Double
+    let status: String
+    let indexedAt: Double?
+    let indexedMtime: Double?
+    let detail: String?
+    let extractor: String?
+}
+
+private struct PreparedFileEntry {
+    let relative: String
+    let url: URL
+    let stamp: FileStamp?
+}
+
+private struct DiscoveryOutcome {
+    let discovered: Int
+    let complete: Bool
+    let scanError: String?
+    let generation: String
+}
+
 /// Off-actor helpers so bounded TaskGroups execute genuinely outside SearchEngine's actor.
 private enum IndexingWorkers {
+    static func listBatch(
+        _ directories: [(relative: String, url: URL)],
+        matcher: ExclusionMatcher,
+        concurrency: Int
+    ) async throws -> [DirectoryListResult] {
+        guard !directories.isEmpty else { return [] }
+        if directories.count == 1 {
+            let item = directories[0]
+            let worker = Task.detached(priority: .utility) { () -> DirectoryListResult in
+                do {
+                    let entries = try LocalFiles.list(item.url, excluding: matcher, relativePrefix: item.relative)
+                    return DirectoryListResult(relative: item.relative, url: item.url, outcome: .success(entries))
+                } catch {
+                    return DirectoryListResult(relative: item.relative, url: item.url, outcome: .failure(error))
+                }
+            }
+            return [await withTaskCancellationHandler(operation: { await worker.value }, onCancel: { worker.cancel() })]
+        }
+        let limit = max(1, min(concurrency, directories.count))
+        return try await withThrowingTaskGroup(of: (Int, DirectoryListResult).self) { group in
+            var nextIndex = 0
+            func submitNext() {
+                guard nextIndex < directories.count else { return }
+                let index = nextIndex
+                let item = directories[index]
+                nextIndex += 1
+                group.addTask {
+                    try Task.checkCancellation()
+                    do {
+                        let entries = try LocalFiles.list(item.url, excluding: matcher, relativePrefix: item.relative)
+                        return (index, DirectoryListResult(relative: item.relative, url: item.url, outcome: .success(entries)))
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch {
+                        return (index, DirectoryListResult(relative: item.relative, url: item.url, outcome: .failure(error)))
+                    }
+                }
+            }
+            for _ in 0..<limit { submitNext() }
+            var results = Array<DirectoryListResult?>(repeating: nil, count: directories.count)
+            while let (index, outcome) = try await group.next() {
+                results[index] = outcome
+                submitNext()
+            }
+            return results.compactMap { $0 }
+        }
+    }
+
     static func readBatch(_ jobs: [PendingExtractionJob], concurrency: Int) async throws -> [Int64: ReadOutcome] {
         guard !jobs.isEmpty else { return [:] }
         let limit = max(1, min(concurrency, jobs.count))
@@ -117,12 +196,13 @@ private enum IndexingWorkers {
 }
 
 extension SearchEngine {
+    /// Full scan (Phase 1 discovery + Phase 2 text/OCR extraction + Phase 3 vector backfill).
     @discardableResult
     public func scan(sourceID: String, verifyAll: Bool = false, scopes requestedScopes: [String]? = nil, progress: @escaping @Sendable (IndexProgress) async -> Void = { _ in }) async throws -> Bool {
         guard !activeScans.contains(sourceID) else { return false }
         let row = try rawSource(sourceID)
         guard row.int("paused") == 0 else { return false }
-        guard let root = try probe(row) else { throw DatabaseError(message:"The source is offline or inaccessible. Its existing index has been retained.") }
+        guard let root = try probe(row) else { throw DatabaseError(message: "The source is offline or inaccessible. Its existing index has been retained.") }
         activeScans.insert(sourceID)
         scanExclusions[sourceID] = decodeExclusions(row.string("exclusions"))
         defer {
@@ -131,6 +211,148 @@ extension SearchEngine {
             pendingScanScopes.removeValue(forKey: sourceID)
             priorityScanScopes.removeValue(forKey: sourceID)
         }
+        do {
+            let discovery = try await runDiscoveryPhase(
+                sourceID: sourceID,
+                row: row,
+                root: root,
+                verifyAll: verifyAll,
+                requestedScopes: requestedScopes,
+                progress: progress
+            )
+            let processed = try await runEnrichmentPhase(
+                sourceID: sourceID,
+                root: root,
+                generation: discovery.generation,
+                discovered: discovery.discovered,
+                progress: progress
+            )
+            try finalizeSource(
+                sourceID: sourceID,
+                complete: discovery.complete,
+                scanError: discovery.scanError
+            )
+            await progress(IndexProgress(sourceID: sourceID, phase: discovery.complete ? "Up to date" : "Scan incomplete", discovered: discovery.discovered, processed: processed))
+        } catch {
+            handleScanError(sourceID: sourceID, error: error)
+            throw error
+        }
+        return true
+    }
+
+    /// Phase 1 only: fast metadata-only directory discovery & reconciliation so filenames and folders
+    /// across multiple sources become searchable immediately before Phase 2/3 extraction & embeddings run.
+    @discardableResult
+    public func discover(sourceID: String, verifyAll: Bool = false, scopes requestedScopes: [String]? = nil, progress: @escaping @Sendable (IndexProgress) async -> Void = { _ in }) async throws -> Bool {
+        guard !activeScans.contains(sourceID) else { return false }
+        let row = try rawSource(sourceID)
+        guard row.int("paused") == 0 else { return false }
+        guard let root = try probe(row) else { throw DatabaseError(message: "The source is offline or inaccessible. Its existing index has been retained.") }
+        activeScans.insert(sourceID)
+        scanExclusions[sourceID] = decodeExclusions(row.string("exclusions"))
+        defer {
+            activeScans.remove(sourceID)
+            scanExclusions.removeValue(forKey: sourceID)
+            pendingScanScopes.removeValue(forKey: sourceID)
+            priorityScanScopes.removeValue(forKey: sourceID)
+        }
+        do {
+            let discovery = try await runDiscoveryPhase(
+                sourceID: sourceID,
+                row: row,
+                root: root,
+                verifyAll: verifyAll,
+                requestedScopes: requestedScopes,
+                progress: progress
+            )
+            try database.transaction {
+                try database.execute("DELETE FROM scan_directories WHERE source_id=?", [.text(sourceID)])
+                try database.execute(
+                    "UPDATE sources SET scan_generation=NULL,scan_scopes=NULL,scan_incomplete=?,last_error=? WHERE id=?",
+                    [.integer(discovery.complete ? 0 : 1), discovery.complete ? .null : .text(discovery.scanError ?? "The scan was incomplete; missing files were retained."), .text(sourceID)]
+                )
+            }
+            try syncHotSource(sourceID)
+        } catch {
+            handleScanError(sourceID: sourceID, error: error)
+            throw error
+        }
+        return true
+    }
+
+    /// Phase 2 & 3 only: runs queued text extraction, OCR, and vector backfill for an already-discovered source.
+    @discardableResult
+    public func enrich(sourceID: String, progress: @escaping @Sendable (IndexProgress) async -> Void = { _ in }) async throws -> Bool {
+        guard !activeScans.contains(sourceID) else { return false }
+        let row = try rawSource(sourceID)
+        guard row.int("paused") == 0 else { return false }
+        guard let root = try probe(row) else { throw DatabaseError(message: "The source is offline or inaccessible. Its existing index has been retained.") }
+        activeScans.insert(sourceID)
+        scanExclusions[sourceID] = decodeExclusions(row.string("exclusions"))
+        defer {
+            activeScans.remove(sourceID)
+            scanExclusions.removeValue(forKey: sourceID)
+        }
+        let wasIncomplete = row.int("scan_incomplete") != 0
+        let priorError = row.optionalString("last_error")
+        let discovered = Int(try database.rows("SELECT COUNT(*) AS count FROM files WHERE source_id=?", [.text(sourceID)]).first?.int("count") ?? 0)
+        do {
+            try database.execute("UPDATE sources SET availability='scanning' WHERE id=?", [.text(sourceID)])
+            try syncHotSource(sourceID)
+            let processed = try await runEnrichmentPhase(
+                sourceID: sourceID,
+                root: root,
+                generation: nil,
+                discovered: discovered,
+                progress: progress
+            )
+            try finalizeSource(sourceID: sourceID, complete: !wasIncomplete, scanError: priorError)
+            await progress(IndexProgress(sourceID: sourceID, phase: !wasIncomplete ? "Up to date" : "Scan incomplete", discovered: discovered, processed: processed))
+        } catch {
+            handleScanError(sourceID: sourceID, error: error)
+            throw error
+        }
+        return true
+    }
+
+    private func handleScanError(sourceID: String, error: Error) {
+        if let row = try? rawSource(sourceID) {
+            if error is CancellationError {
+                try? database.execute("UPDATE sources SET availability='paused',paused=1 WHERE id=?", [.text(sourceID)])
+            } else if row.string("availability") != "offline" {
+                try? database.execute("UPDATE sources SET availability='error',last_error=? WHERE id=?", [.text(error.localizedDescription), .text(sourceID)])
+            }
+            try? syncHotSource(sourceID)
+        }
+    }
+
+    private func finalizeSource(sourceID: String, complete: Bool, scanError: String?) throws {
+        let fresh = try rawSource(sourceID)
+        try database.transaction {
+            if complete {
+                try database.execute(
+                    "UPDATE sources SET availability=?,last_scan=?,last_error=NULL,scan_generation=NULL,scan_scopes=NULL,scan_incomplete=0 WHERE id=?",
+                    [.text(fresh.int("paused") == 1 ? "paused" : "online"), .real(Date().timeIntervalSince1970), .text(sourceID)]
+                )
+            } else {
+                try database.execute(
+                    "UPDATE sources SET availability='error',last_error=?,scan_generation=NULL,scan_scopes=NULL,scan_incomplete=0 WHERE id=?",
+                    [.text(scanError ?? "The scan was incomplete; missing files were retained."), .text(sourceID)]
+                )
+            }
+            try database.execute("DELETE FROM scan_directories WHERE source_id=?", [.text(sourceID)])
+        }
+        try syncHotSource(sourceID)
+    }
+
+    private func runDiscoveryPhase(
+        sourceID: String,
+        row: SQLRow,
+        root: URL,
+        verifyAll: Bool,
+        requestedScopes: [String]?,
+        progress: @escaping @Sendable (IndexProgress) async -> Void
+    ) async throws -> DiscoveryOutcome {
         // Interrupted scoped scans restart as a full reconciliation; full scans retain their durable frontier.
         let interruptedScopedScan = row.optionalString("scan_scopes") != nil
         var scopes = ChangeJournal.minimalScopes((verifyAll || interruptedScopedScan || row.optionalString("scan_generation") != nil) ? [""] : (requestedScopes ?? [""]))
@@ -145,134 +367,255 @@ extension SearchEngine {
                 return candidate
             })
         }
-        let generation = (verifyAll || interruptedScopedScan || requestedScopes != nil ? nil:row.optionalString("scan_generation")) ?? UUID().uuidString
+        let generation = (verifyAll || interruptedScopedScan || requestedScopes != nil ? nil : row.optionalString("scan_generation")) ?? UUID().uuidString
         let continuing = row.optionalString("scan_generation") == generation
-        var discovered = continuing ? Int(try database.rows("SELECT COUNT(*) AS count FROM files WHERE source_id=? AND generation=?",[.text(sourceID),.text(generation)]).first?.int("count") ?? 0):0
-        var processed = 0
+        var discovered = continuing ? Int(try database.rows("SELECT COUNT(*) AS count FROM files WHERE source_id=? AND generation=?", [.text(sourceID), .text(generation)]).first?.int("count") ?? 0) : 0
         var complete = !continuing || row.int("scan_incomplete") == 0
         var scanError: String?
         let indexRoot = databaseURL.deletingLastPathComponent().standardizedFileURL.path
-        try database.execute("UPDATE sources SET availability='scanning',last_error=NULL WHERE id=?",[.text(sourceID)])
-        if !continuing {
-            try database.transaction {
-                try database.execute("DELETE FROM scan_directories WHERE source_id=?",[.text(sourceID)])
+        let sourceHasExistingFiles = try !database.rows("SELECT 1 FROM files WHERE source_id=? LIMIT 1", [.text(sourceID)]).isEmpty
+        let listConcurrency = min(6, max(2, ProcessInfo.processInfo.activeProcessorCount / 2))
+
+        try database.transaction {
+            try database.execute("UPDATE sources SET availability='scanning',last_error=NULL WHERE id=?", [.text(sourceID)])
+            if !continuing {
+                try database.execute("DELETE FROM scan_directories WHERE source_id=?", [.text(sourceID)])
                 for scope in scopes {
                     try database.execute("INSERT INTO scan_directories(source_id,relative_path) VALUES(?,?)", [.text(sourceID), .text(scope)])
                 }
-                try database.execute("UPDATE sources SET scan_scopes=? WHERE id=?", [scopes == [""] ? .null : .text("scoped"), .text(sourceID)])
-                try database.execute("UPDATE sources SET scan_generation=?,scan_incomplete=0 WHERE id=?",[.text(generation),.text(sourceID)])
+                try database.execute("UPDATE sources SET scan_scopes=?,scan_generation=?,scan_incomplete=0 WHERE id=?", [scopes == [""] ? .null : .text("scoped"), .text(generation), .text(sourceID)])
             }
         }
-        do {
-            // Phase 1: Metadata-only directory discovery so filenames and folders become searchable immediately.
-            while let directory = try nextScanDirectory(sourceID) {
-                try checkScan(sourceID)
-                let relative = directory.string("relative_path")
-                let folder = relative.isEmpty ? root : root.appendingPathComponent(relative,isDirectory:true)
-                let exclusions = try cachedExclusions(sourceID)
-                do {
-                    let entries = try await fileIO { try LocalFiles.list(folder) }
-                    if !LocalFiles.excluded(relative, patterns: exclusions) {
-                        try database.execute("""
-                            INSERT INTO folders(source_id,relative_path,name,generation) VALUES(?,?,?,?)
-                            ON CONFLICT(source_id,relative_path) DO UPDATE SET generation=excluded.generation,name=excluded.name
-                            """, [.text(sourceID), .text(relative), .text(folder.lastPathComponent), .text(generation)])
+        try syncHotSource(sourceID)
+
+        let skippedBundleExtensions: Set<String> = ["app", "framework", "bundle", "xpc", "appex"]
+        let skippedSystemPaths: Set<String> = ["/.nofollow", "/.resolve", "/.vol"]
+
+        // Phase 1: Batched parallel directory discovery with a single SQLite commit per batch.
+        while true {
+            try checkScan(sourceID)
+            let batchDirs = try nextScanDirectories(sourceID, limit: 16)
+            guard !batchDirs.isEmpty else { break }
+
+            let exclusions = try cachedExclusions(sourceID)
+            let matcher = ExclusionMatcher(patterns: exclusions)
+            let dirItems = batchDirs.map { relative in
+                (relative: relative, url: relative.isEmpty ? root : root.appendingPathComponent(relative, isDirectory: true))
+            }
+
+            let listed = try await IndexingWorkers.listBatch(dirItems, matcher: matcher, concurrency: listConcurrency)
+            try checkScan(sourceID)
+
+            // Re-read exclusions in case settings changed while off-actor listing ran.
+            let currentExclusions = try cachedExclusions(sourceID)
+            let currentMatcher = currentExclusions == exclusions ? matcher : ExclusionMatcher(patterns: currentExclusions)
+
+            var foldersToUpsert: [(relative: String, name: String)] = []
+            var subdirsToQueue: [String] = []
+            var filesToObserve: [PreparedFileEntry] = []
+            var completedDirs: [String] = []
+            var failedDirs: [(relative: String, error: Error)] = []
+
+            for item in listed {
+                switch item.outcome {
+                case .failure(let error):
+                    if error is CancellationError { throw CancellationError() }
+                    failedDirs.append((item.relative, error))
+                    completedDirs.append(item.relative)
+                case .success(let entries):
+                    if !currentMatcher.matchesRelativePath(item.relative) {
+                        foldersToUpsert.append((item.relative, item.url.lastPathComponent))
                     }
-                    for start in stride(from:0,to:entries.count,by:200) {
-                        try checkScan(sourceID)
-                        let currentExclusions = try cachedExclusions(sourceID)
-                        try database.transaction {
-                            for entry in entries[start..<min(start+200,entries.count)] {
-                                let path = relative.isEmpty ? entry.url.lastPathComponent : relative+"/"+entry.url.lastPathComponent
-                                guard !entry.isSymlink, !LocalFiles.excluded(path,patterns:currentExclusions) else { continue }
-                                // Never index the app's own database, WAL or caches when its parent is selected.
-                                if entry.url.path == indexRoot || entry.url.path.hasPrefix(indexRoot+"/") { continue }
-                                if entry.isDirectory {
-                                    guard ![".app", ".framework", ".bundle", ".xpc", ".appex"].contains("." + entry.url.pathExtension.lowercased()),
-                                          !["/.nofollow", "/.resolve", "/.vol"].contains(entry.url.path) else { continue }
-                                    try database.execute("INSERT OR IGNORE INTO scan_directories(source_id,relative_path) VALUES(?,?)",[.text(sourceID),.text(path)])
-                                } else if entry.isRegular {
-                                    do { try observe(entry.url,stamp:entry.stamp,relative:path,sourceID:sourceID,generation:generation,verifyAll:verifyAll); discovered += 1 }
-                                    catch {
-                                        complete = false; scanError = error.localizedDescription
-                                        try database.execute("UPDATE sources SET scan_incomplete=1 WHERE id=?",[.text(sourceID)])
-                                    }
-                                }
+                    for entry in entries {
+                        let name = entry.url.lastPathComponent
+                        let path = item.relative.isEmpty ? name : item.relative + "/" + name
+                        guard !entry.isSymlink, !currentMatcher.matchesChild(name: name, relativePath: path) else { continue }
+                        // Never index the app's own database, WAL or caches when its parent is selected.
+                        if entry.url.path == indexRoot || entry.url.path.hasPrefix(indexRoot + "/") { continue }
+                        if entry.isDirectory {
+                            let ext = entry.url.pathExtension.lowercased()
+                            guard !skippedBundleExtensions.contains(ext),
+                                  !skippedSystemPaths.contains(entry.url.path) else { continue }
+                            subdirsToQueue.append(path)
+                        } else if entry.isRegular {
+                            filesToObserve.append(PreparedFileEntry(relative: path, url: entry.url, stamp: entry.stamp))
+                        }
+                    }
+                    completedDirs.append(item.relative)
+                }
+            }
+
+            // Handle any directory enumeration errors cleanly.
+            for failure in failedDirs {
+                complete = false
+                try database.execute("UPDATE sources SET scan_incomplete=1 WHERE id=?", [.text(sourceID)])
+                scanError = "Could not enumerate \(failure.relative.isEmpty ? root.lastPathComponent : failure.relative): \(failure.error.localizedDescription)"
+                if LocalFiles.permissionError(failure.error) {
+                    if failure.relative.isEmpty { try revokeSource(sourceID) }
+                    else { try revokeScope(sourceID, relative: failure.relative) }
+                }
+            }
+
+            // Batch-prefetch existing file metadata in chunks of 400 (0 SELECTs for initial scans).
+            var existingByPath: [String: ExistingFileInfo] = [:]
+            if sourceHasExistingFiles && !filesToObserve.isEmpty {
+                existingByPath.reserveCapacity(filesToObserve.count)
+                for start in stride(from: 0, to: filesToObserve.count, by: 400) {
+                    let slice = filesToObserve[start..<min(start + 400, filesToObserve.count)]
+                    let placeholders = slice.map { _ in "?" }.joined(separator: ",")
+                    let args: [SQLValue] = [.text(sourceID)] + slice.map { .text($0.relative) }
+                    let rows = try database.rows("""
+                        SELECT f.id,f.relative_path,f.size,f.mtime,f.ctime,f.status,f.indexed_at,f.indexed_mtime,f.detail,c.extractor
+                        FROM files f LEFT JOIN contents c ON c.id=f.content_id
+                        WHERE f.source_id=? AND f.relative_path IN (\(placeholders))
+                        """, args)
+                    for r in rows {
+                        existingByPath[r.string("relative_path")] = ExistingFileInfo(
+                            id: r.int("id"),
+                            size: r.int("size"),
+                            mtime: r.double("mtime"),
+                            ctime: r.double("ctime"),
+                            status: r.string("status"),
+                            indexedAt: r.date("indexed_at")?.timeIntervalSince1970,
+                            indexedMtime: r.date("indexed_mtime")?.timeIntervalSince1970,
+                            detail: r.optionalString("detail"),
+                            extractor: r.optionalString("extractor")
+                        )
+                    }
+                }
+            }
+
+            // Commit folders, new subdirectories, observed files, and done=1 marks in batched transactions (<= 1,000 files per commit).
+            let chunkSize = 1000
+            let totalFileChunks = max(1, (filesToObserve.count + chunkSize - 1) / chunkSize)
+            var discoveredHotFiles: [HotFileEntry] = []
+            discoveredHotFiles.reserveCapacity(filesToObserve.count)
+            let discoveredHotFolders = foldersToUpsert.map {
+                HotFolderEntry(sourceID: sourceID, relativePath: $0.relative, name: $0.name)
+            }
+
+            for chunkIndex in 0..<totalFileChunks {
+                try checkScan(sourceID)
+                let start = chunkIndex * chunkSize
+                let end = min(start + chunkSize, filesToObserve.count)
+                let isFirstChunk = chunkIndex == 0
+                let isLastChunk = chunkIndex == totalFileChunks - 1
+
+                try database.transaction {
+                    if isFirstChunk {
+                        for folder in foldersToUpsert {
+                            try database.execute("""
+                                INSERT INTO folders(source_id,relative_path,name,generation) VALUES(?,?,?,?)
+                                ON CONFLICT(source_id,relative_path) DO UPDATE SET generation=excluded.generation,name=excluded.name
+                                """, [.text(sourceID), .text(folder.relative), .text(folder.name), .text(generation)])
+                        }
+                        for subdir in subdirsToQueue {
+                            try database.execute("INSERT OR IGNORE INTO scan_directories(source_id,relative_path) VALUES(?,?)", [.text(sourceID), .text(subdir)])
+                        }
+                    }
+
+                    if start < end {
+                        for item in filesToObserve[start..<end] {
+                            do {
+                                let hotEntry = try observeInTransaction(
+                                    item.url,
+                                    stamp: item.stamp,
+                                    relative: item.relative,
+                                    sourceID: sourceID,
+                                    generation: generation,
+                                    verifyAll: verifyAll,
+                                    existing: existingByPath[item.relative]
+                                )
+                                discoveredHotFiles.append(hotEntry)
+                                discovered += 1
+                            } catch {
+                                complete = false
+                                scanError = error.localizedDescription
+                                try database.execute("UPDATE sources SET scan_incomplete=1 WHERE id=?", [.text(sourceID)])
                             }
                         }
-                        await progress(IndexProgress(sourceID:sourceID,phase:"Discovering files",discovered:discovered,processed:processed,currentPath:relative))
-                        await Task.yield()
                     }
-                } catch is CancellationError { throw CancellationError() }
-                catch {
-                    complete = false
-                    try database.execute("UPDATE sources SET scan_incomplete=1 WHERE id=?",[.text(sourceID)])
-                    scanError = "Could not enumerate \(relative.isEmpty ? root.lastPathComponent:relative): \(error.localizedDescription)"
-                    if LocalFiles.permissionError(error) {
-                        if relative.isEmpty { try revokeSource(sourceID) }
-                        else { try revokeScope(sourceID,relative:relative) }
+
+                    if isLastChunk {
+                        for doneRelative in completedDirs {
+                            try database.execute("UPDATE scan_directories SET done=1 WHERE source_id=? AND relative_path=?", [.text(sourceID), .text(doneRelative)])
+                        }
                     }
                 }
-                try database.execute("UPDATE scan_directories SET done=1 WHERE source_id=? AND relative_path=?",[.text(sourceID),.text(relative)])
             }
-            try checkScan(sourceID)
-            // A failed or partial enumeration cannot turn into deletion, even when a mount remains present.
-            if complete {
-                guard let _ = try probe(try rawSource(sourceID)) else { throw DatabaseError(message:"Source disconnected during reconciliation. Nothing was deleted.") }
-                try database.transaction {
-                    for scope in scopes {
-                        try database.execute("DELETE FROM folders WHERE source_id=? AND generation<>? AND (?='' OR relative_path=? OR substr(relative_path,1,length(?))=?)", [.text(sourceID), .text(generation), .text(scope), .text(scope), .text(scope + "/"), .text(scope + "/")])
-                        try database.execute("DELETE FROM files WHERE source_id=? AND generation<>? AND (?='' OR relative_path=? OR substr(relative_path,1,length(?))=?)", [.text(sourceID), .text(generation), .text(scope), .text(scope), .text(scope + "/"), .text(scope + "/")])
-                    }
-                    try cleanOrphans()
+
+            hotIndex.upsertDiscoveredBatch(
+                sourceID: sourceID,
+                files: discoveredHotFiles,
+                folders: discoveredHotFolders,
+                dataVersion: try? database.dataVersion()
+            )
+
+            let reportedPath = batchDirs.first ?? ""
+            await progress(IndexProgress(sourceID: sourceID, phase: "Discovering files", discovered: discovered, processed: 0, currentPath: reportedPath))
+            await Task.yield()
+        }
+
+        try checkScan(sourceID)
+        // A failed or partial enumeration cannot turn into deletion, even when a mount remains present.
+        if complete {
+            guard let _ = try probe(try rawSource(sourceID)) else { throw DatabaseError(message: "Source disconnected during reconciliation. Nothing was deleted.") }
+            try database.transaction {
+                for scope in scopes {
+                    try database.execute("DELETE FROM folders WHERE source_id=? AND generation<>? AND (?='' OR relative_path=? OR substr(relative_path,1,length(?))=?)", [.text(sourceID), .text(generation), .text(scope), .text(scope), .text(scope + "/"), .text(scope + "/")])
+                    try database.execute("DELETE FROM files WHERE source_id=? AND generation<>? AND (?='' OR relative_path=? OR substr(relative_path,1,length(?))=?)", [.text(sourceID), .text(generation), .text(scope), .text(scope), .text(scope + "/"), .text(scope + "/")])
                 }
-                try database.execute("UPDATE sources SET availability='scanning' WHERE id=?",[.text(sourceID)])
+                try cleanOrphans()
             }
-            // Phase 2: Parallel extraction outside the actor with batched SQLite commits. OCR is its own lower-priority pass.
-            let processorCount = ProcessInfo.processInfo.activeProcessorCount
-            for phase in ["text","ocr"] {
-                let isOCR = phase == "ocr"
-                if isOCR, !(try source(sourceID).ocrEnabled) { continue }
-                let batchSize = isOCR ? 10 : 25
-                let workerCount = isOCR ? min(3, max(2, processorCount / 4)) : min(6, max(4, processorCount / 2))
-                var cursor: Int64 = 0
-                while true {
-                    try checkScan(sourceID)
-                    let batch = try database.rows("""
+            try database.execute("UPDATE sources SET availability='scanning' WHERE id=?", [.text(sourceID)])
+            try hotIndex.reloadSource(sourceID, from: database)
+        }
+        return DiscoveryOutcome(discovered: discovered, complete: complete, scanError: scanError, generation: generation)
+    }
+
+    private func runEnrichmentPhase(
+        sourceID: String,
+        root: URL,
+        generation: String?,
+        discovered: Int,
+        progress: @escaping @Sendable (IndexProgress) async -> Void
+    ) async throws -> Int {
+        var processed = 0
+        // Phase 2: Parallel extraction outside the actor with batched SQLite commits. OCR is its own lower-priority pass.
+        let processorCount = ProcessInfo.processInfo.activeProcessorCount
+        for phase in ["text", "ocr"] {
+            let isOCR = phase == "ocr"
+            if isOCR, !(try source(sourceID).ocrEnabled) { continue }
+            let batchSize = isOCR ? 10 : 25
+            let workerCount = isOCR ? min(3, max(2, processorCount / 4)) : min(6, max(4, processorCount / 2))
+            var cursor: Int64 = 0
+            while true {
+                try checkScan(sourceID)
+                let batch: [SQLRow]
+                if let generation {
+                    batch = try database.rows("""
                         SELECT f.*,j.phase,j.attempts FROM jobs j JOIN files f ON f.id=j.file_id
                         WHERE f.source_id=? AND j.phase=? AND j.retry_at<=? AND f.generation=? AND f.id>?
                         ORDER BY f.id LIMIT ?
                         """, [.text(sourceID), .text(phase), .real(Date().timeIntervalSince1970), .text(generation), .integer(cursor), .integer(Int64(batchSize))])
-                    guard !batch.isEmpty else { break }
-                    cursor = batch.last!.int("id")
-                    let currentPath = batch.first?.string("relative_path") ?? ""
-                    await progress(IndexProgress(sourceID:sourceID,phase:isOCR ? "Recognizing scanned text":"Indexing documents",discovered:discovered,processed:processed,currentPath:currentPath))
-                    processed += try await processBatch(batch, root: root, sourceID: sourceID, ocr: isOCR, concurrency: workerCount)
-                    await Task.yield()
+                } else {
+                    batch = try database.rows("""
+                        SELECT f.*,j.phase,j.attempts FROM jobs j JOIN files f ON f.id=j.file_id
+                        WHERE f.source_id=? AND j.phase=? AND j.retry_at<=? AND f.id>?
+                        ORDER BY f.id LIMIT ?
+                        """, [.text(sourceID), .text(phase), .real(Date().timeIntervalSince1970), .integer(cursor), .integer(Int64(batchSize))])
                 }
+                guard !batch.isEmpty else { break }
+                cursor = batch.last!.int("id")
+                let currentPath = batch.first?.string("relative_path") ?? ""
+                await progress(IndexProgress(sourceID: sourceID, phase: isOCR ? "Recognizing scanned text" : "Indexing documents", discovered: discovered, processed: processed, currentPath: currentPath))
+                processed += try await processBatch(batch, root: root, sourceID: sourceID, ocr: isOCR, concurrency: workerCount)
+                await Task.yield()
             }
-            // Phase 3: Decoupled cross-file vector embedding pass with no artificial throttling.
-            try await backfillVectors(sourceID:sourceID,progress:progress,discovered:discovered,processed:processed)
-            let fresh = try rawSource(sourceID)
-            if complete {
-                try database.execute("UPDATE sources SET availability=?,last_scan=?,last_error=NULL WHERE id=?",[.text(fresh.int("paused") == 1 ? "paused":"online"),.real(Date().timeIntervalSince1970),.text(sourceID)])
-            } else {
-                try database.execute("UPDATE sources SET availability='error',last_error=? WHERE id=?",[.text(scanError ?? "The scan was incomplete; missing files were retained."),.text(sourceID)])
-            }
-            try database.execute("UPDATE sources SET scan_generation=NULL,scan_scopes=NULL,scan_incomplete=0 WHERE id=?",[.text(sourceID)])
-            try database.execute("DELETE FROM scan_directories WHERE source_id=?",[.text(sourceID)])
-            await progress(IndexProgress(sourceID:sourceID,phase:complete ? "Up to date":"Scan incomplete",discovered:discovered,processed:processed))
-        } catch {
-            if let row = try? rawSource(sourceID) {
-                if error is CancellationError {
-                    try? database.execute("UPDATE sources SET availability='paused',paused=1 WHERE id=?",[.text(sourceID)])
-                } else if row.string("availability") != "offline" {
-                    try? database.execute("UPDATE sources SET availability='error',last_error=? WHERE id=?",[.text(error.localizedDescription),.text(sourceID)])
-                }
-            }
-            throw error
         }
-        return true
+        // Phase 3: Decoupled cross-file vector embedding pass with no artificial throttling.
+        try await backfillVectors(sourceID: sourceID, progress: progress, discovered: discovered, processed: processed)
+        return processed
     }
 
     /// Move changed subtrees ahead of an active full scan, including folders it
@@ -290,7 +633,7 @@ extension SearchEngine {
         return exclusions
     }
 
-    private func nextScanDirectory(_ sourceID: String) throws -> SQLRow? {
+    private func nextScanDirectories(_ sourceID: String, limit: Int) throws -> [String] {
         if let changed = pendingScanScopes.removeValue(forKey: sourceID) {
             try database.transaction {
                 for scope in changed {
@@ -301,10 +644,16 @@ extension SearchEngine {
             priorityScanScopes[sourceID] = ChangeJournal.minimalScopes((priorityScanScopes[sourceID] ?? []) + changed)
         }
         while let scope = priorityScanScopes[sourceID]?.first {
-            if let next = try database.rows("SELECT relative_path FROM scan_directories WHERE source_id=? AND done=0 AND (?='' OR relative_path=? OR substr(relative_path,1,length(?))=?) ORDER BY length(relative_path),relative_path LIMIT 1", [.text(sourceID), .text(scope), .text(scope), .text(scope + "/"), .text(scope + "/")]).first { return next }
+            if let next = try database.rows("SELECT relative_path FROM scan_directories WHERE source_id=? AND done=0 AND (?='' OR relative_path=? OR substr(relative_path,1,length(?))=?) ORDER BY length(relative_path),relative_path LIMIT 1", [.text(sourceID), .text(scope), .text(scope), .text(scope + "/"), .text(scope + "/")]).first {
+                return [next.string("relative_path")]
+            }
             priorityScanScopes[sourceID]?.removeFirst()
         }
-        return try database.rows("SELECT relative_path FROM scan_directories WHERE source_id=? AND done=0 ORDER BY CASE WHEN relative_path='Documents' OR relative_path LIKE 'Documents/%' THEN 0 WHEN relative_path='Desktop' OR relative_path LIKE 'Desktop/%' THEN 1 ELSE 2 END,length(relative_path),relative_path LIMIT 1", [.text(sourceID)]).first
+        let rows = try database.rows(
+            "SELECT relative_path FROM scan_directories WHERE source_id=? AND done=0 ORDER BY CASE WHEN relative_path='Documents' OR relative_path LIKE 'Documents/%' THEN 0 WHEN relative_path='Desktop' OR relative_path LIKE 'Desktop/%' THEN 1 ELSE 2 END,length(relative_path),relative_path LIMIT ?",
+            [.text(sourceID), .integer(Int64(max(1, limit)))]
+        )
+        return rows.map { $0.string("relative_path") }
     }
 
     func checkScan(_ id: String) throws {
@@ -312,26 +661,87 @@ extension SearchEngine {
         if try rawSource(id).int("paused") == 1 { throw CancellationError() }
     }
 
-    private func observe(_ url: URL, stamp cachedStamp: FileStamp?, relative: String, sourceID: String, generation: String, verifyAll: Bool) throws {
+    private func observeInTransaction(
+        _ url: URL,
+        stamp cachedStamp: FileStamp?,
+        relative: String,
+        sourceID: String,
+        generation: String,
+        verifyAll: Bool,
+        existing: ExistingFileInfo?
+    ) throws -> HotFileEntry {
         let stamp = try cachedStamp ?? FileStamp.read(url)
-        let existing = try database.rows("SELECT f.*,c.extractor FROM files f LEFT JOIN contents c ON c.id=f.content_id WHERE f.source_id=? AND f.relative_path=?",[.text(sourceID),.text(relative)]).first
-        let changed = existing == nil || existing!.int("size") != stamp.size || abs(existing!.double("mtime")-stamp.modified.timeIntervalSince1970) > 0.000001 || abs(existing!.double("ctime")-stamp.changed.timeIntervalSince1970) > 0.000001
+        let mtime = stamp.modified.timeIntervalSince1970
+        let ctime = stamp.changed.timeIntervalSince1970
         let ext = url.pathExtension.lowercased()
-        let supported = !SearchPresentation.isDependencyPath(url.path) && (DocumentExtractor.supportedExtensions.contains(ext) || ["readme","license","makefile","dockerfile","gemfile",".gitignore"].contains(url.lastPathComponent.lowercased()))
-        let status = supported ? "queued":"unsupported"
-        try database.execute("""
-            INSERT INTO files(source_id,relative_path,name,ext,size,mtime,ctime,generation,status,detail) VALUES(?,?,?,?,?,?,?,?,?,?)
-            ON CONFLICT(source_id,relative_path) DO UPDATE SET size=excluded.size,mtime=excluded.mtime,ctime=excluded.ctime,generation=excluded.generation
-            """,[.text(sourceID),.text(relative),.text(url.lastPathComponent),.text(ext),.integer(stamp.size),.real(stamp.modified.timeIntervalSince1970),.real(stamp.changed.timeIntervalSince1970),.text(generation),.text(status),supported ? .null:.text("Content unsupported; filename and metadata are searchable.")])
-        let fileID = existing?.int("id") ?? database.lastID
-        let needsRetry = ["failed","denied","queued"].contains(existing?.string("status") ?? "")
-        let versionChanged = existing?.optionalString("extractor").map { !$0.hasPrefix(DocumentExtractor.version+":"+ext+":") } ?? false
-        if supported && (changed || verifyAll || needsRetry || versionChanged) {
-            if changed || verifyAll { try database.execute("UPDATE files SET status='queued',detail=NULL WHERE id=?",[.integer(fileID)]) }
-            try database.execute("INSERT INTO jobs(file_id,phase) VALUES(?,'text') ON CONFLICT(file_id) DO UPDATE SET phase=CASE WHEN ?=1 THEN 'text' ELSE jobs.phase END,retry_at=CASE WHEN ?=1 THEN 0 ELSE jobs.retry_at END",[.integer(fileID),.integer(changed || verifyAll ? 1:0),.integer(changed || verifyAll ? 1:0)])
-        } else if existing?.string("status") == "needsOCR" {
-            try database.execute("INSERT OR IGNORE INTO jobs(file_id,phase) VALUES(?,'ocr')",[.integer(fileID)])
+        let isDocument = SearchPresentation.isDocument(extension: ext)
+        let name = url.lastPathComponent
+        let supported = !SearchPresentation.isDependencyPath(relative) && (DocumentExtractor.supportedExtensions.contains(ext) || ["readme", "license", "makefile", "dockerfile", "gemfile", ".gitignore"].contains(name.lowercased()))
+        let changed = existing == nil || existing!.size != stamp.size || abs(existing!.mtime - mtime) > 0.000001 || abs(existing!.ctime - ctime) > 0.000001
+        let needsRetry = ["failed", "denied", "queued"].contains(existing?.status ?? "")
+        let versionChanged = existing?.extractor.map { !$0.hasPrefix(DocumentExtractor.version + ":" + ext + ":") } ?? false
+
+        if let existing, !changed && !verifyAll && !needsRetry && !versionChanged {
+            // Fast path: unchanged file only updates its generation stamp without firing FTS triggers.
+            try database.execute("UPDATE files SET generation=?,is_document=? WHERE id=?", [.text(generation), .integer(isDocument ? 1 : 0), .integer(existing.id)])
+            if existing.status == "needsOCR" {
+                try database.execute("INSERT OR IGNORE INTO jobs(file_id,phase) VALUES(?,'ocr')", [.integer(existing.id)])
+            }
+            return HotFileEntry(
+                fileID: existing.id,
+                sourceID: sourceID,
+                relativePath: relative,
+                name: name,
+                ext: ext,
+                isDocument: isDocument,
+                mtime: mtime,
+                indexedAt: existing.indexedAt,
+                indexedMtime: existing.indexedMtime,
+                status: ContentStatus(rawValue: existing.status) ?? .queued,
+                detail: existing.detail
+            )
         }
+
+        let initialStatus = supported ? "queued" : "unsupported"
+        let initialDetail: String? = supported ? nil : "Content unsupported; filename and metadata are searchable."
+        try database.execute("""
+            INSERT INTO files(source_id,relative_path,name,ext,is_document,size,mtime,ctime,generation,status,detail) VALUES(?,?,?,?,?,?,?,?,?,?,?)
+            ON CONFLICT(source_id,relative_path) DO UPDATE SET is_document=excluded.is_document,size=excluded.size,mtime=excluded.mtime,ctime=excluded.ctime,generation=excluded.generation
+            """, [
+                .text(sourceID), .text(relative), .text(name), .text(ext), .integer(isDocument ? 1 : 0),
+                .integer(stamp.size), .real(mtime), .real(ctime), .text(generation), .text(initialStatus),
+                initialDetail.map(SQLValue.text) ?? .null
+            ])
+        let fileID = existing?.id ?? database.lastID
+        var finalStatus = ContentStatus(rawValue: existing?.status ?? initialStatus) ?? .queued
+        var finalDetail = existing?.detail ?? initialDetail
+        if supported && (changed || verifyAll || needsRetry || versionChanged) {
+            if changed || verifyAll {
+                try database.execute("UPDATE files SET status='queued',detail=NULL WHERE id=?", [.integer(fileID)])
+                finalStatus = .queued
+                finalDetail = nil
+            }
+            try database.execute(
+                "INSERT INTO jobs(file_id,phase) VALUES(?,'text') ON CONFLICT(file_id) DO UPDATE SET phase=CASE WHEN ?=1 THEN 'text' ELSE jobs.phase END,retry_at=CASE WHEN ?=1 THEN 0 ELSE jobs.retry_at END",
+                [.integer(fileID), .integer(changed || verifyAll ? 1 : 0), .integer(changed || verifyAll ? 1 : 0)]
+            )
+        } else if existing?.status == "needsOCR" {
+            try database.execute("INSERT OR IGNORE INTO jobs(file_id,phase) VALUES(?,'ocr')", [.integer(fileID)])
+        }
+
+        return HotFileEntry(
+            fileID: fileID,
+            sourceID: sourceID,
+            relativePath: relative,
+            name: name,
+            ext: ext,
+            isDocument: isDocument,
+            mtime: mtime,
+            indexedAt: existing?.indexedAt,
+            indexedMtime: existing?.indexedMtime,
+            status: finalStatus,
+            detail: finalDetail
+        )
     }
 
     private func processBatch(_ rows: [SQLRow], root: URL, sourceID: String, ocr: Bool, concurrency: Int) async throws -> Int {
@@ -367,6 +777,7 @@ extension SearchEngine {
                     try database.execute("DELETE FROM files WHERE id=?", [.integer(id)])
                 }
             }
+            for id in excludedIDs { hotIndex.markFileDenied(id) }
         }
         guard !jobs.isEmpty else { return rows.count }
 
@@ -425,6 +836,8 @@ extension SearchEngine {
         // Stage D: Commit the entire batch in a single SQLite transaction.
         let currentExclusions = try cachedExclusions(sourceID)
         var permissionDeniedIDs: [Int64] = []
+        var hotUpdates: [HotFileStatusUpdate] = []
+        hotUpdates.reserveCapacity(jobs.count)
         let now = Date().timeIntervalSince1970
 
         try database.transaction {
@@ -443,6 +856,7 @@ extension SearchEngine {
                         let delay = min(86400.0, 30 * pow(2, Double(min(12, job.attempts))))
                         try database.execute("UPDATE files SET status='failed',detail=? WHERE id=?", [.text(error.localizedDescription), .integer(job.fileID)])
                         try database.execute("UPDATE jobs SET attempts=attempts+1,retry_at=? WHERE file_id=?", [.real(now + delay), .integer(job.fileID)])
+                        hotUpdates.append(HotFileStatusUpdate(fileID: job.fileID, status: .failed, detail: error.localizedDescription))
                     }
                 }
 
@@ -451,15 +865,23 @@ extension SearchEngine {
                     try recordFailure(error)
 
                 case .unchanged(let status, let detail, let stamp):
+                    let mtime = stamp.modified.timeIntervalSince1970
                     try database.execute(
                         "UPDATE files SET status=?,detail=?,mtime=?,indexed_mtime=? WHERE id=?",
-                        [.text(status), detail.map(SQLValue.text) ?? .null, .real(stamp.modified.timeIntervalSince1970), .real(stamp.modified.timeIntervalSince1970), .integer(job.fileID)]
+                        [.text(status), detail.map(SQLValue.text) ?? .null, .real(mtime), .real(mtime), .integer(job.fileID)]
                     )
                     if status == "needsOCR" {
                         try database.execute("UPDATE jobs SET phase='ocr',attempts=0,retry_at=0 WHERE file_id=?", [.integer(job.fileID)])
                     } else {
                         try database.execute("DELETE FROM jobs WHERE file_id=?", [.integer(job.fileID)])
                     }
+                    hotUpdates.append(HotFileStatusUpdate(
+                        fileID: job.fileID,
+                        status: ContentStatus(rawValue: status) ?? .indexed,
+                        detail: detail,
+                        indexedMtime: mtime,
+                        mtime: mtime
+                    ))
 
                 case .cached(let contentID, let status, let detail, let hash, let stamp):
                     // Confirm cached content row still exists inside this transaction.
@@ -467,9 +889,10 @@ extension SearchEngine {
                         try recordFailure(DatabaseError(message: "Cached content changed during indexing; retrying."))
                         continue
                     }
+                    let mtime = stamp.modified.timeIntervalSince1970
                     try database.execute(
                         "UPDATE files SET content_id=?,fingerprint=?,status=?,detail=?,indexed_at=?,indexed_mtime=?,mtime=?,size=? WHERE id=?",
-                        [.integer(contentID), .text(hash), .text(status), detail.map(SQLValue.text) ?? .null, .real(now), .real(stamp.modified.timeIntervalSince1970), .real(stamp.modified.timeIntervalSince1970), .integer(stamp.size), .integer(job.fileID)]
+                        [.integer(contentID), .text(hash), .text(status), detail.map(SQLValue.text) ?? .null, .real(now), .real(mtime), .real(mtime), .integer(stamp.size), .integer(job.fileID)]
                     )
                     if status == "needsOCR" && !ocr {
                         try database.execute("UPDATE jobs SET phase='ocr',attempts=0,retry_at=0 WHERE file_id=?", [.integer(job.fileID)])
@@ -479,6 +902,14 @@ extension SearchEngine {
                     if let previousID = job.oldContentID, previousID != contentID {
                         try database.execute("DELETE FROM contents WHERE id=? AND NOT EXISTS(SELECT 1 FROM files WHERE content_id=?)", [.integer(previousID), .integer(previousID)])
                     }
+                    hotUpdates.append(HotFileStatusUpdate(
+                        fileID: job.fileID,
+                        status: ContentStatus(rawValue: status) ?? .indexed,
+                        detail: detail,
+                        indexedAt: now,
+                        indexedMtime: mtime,
+                        mtime: mtime
+                    ))
 
                 case .extract(let key, let readResult):
                     guard let extracted = extractionOutcomes[key] else { continue }
@@ -489,6 +920,7 @@ extension SearchEngine {
                         if result.status == .failed || result.status == .locked {
                             try database.execute("UPDATE files SET status=?,detail=? WHERE id=?", [.text(result.status.rawValue), result.detail.map(SQLValue.text) ?? .null, .integer(job.fileID)])
                             try database.execute("DELETE FROM jobs WHERE file_id=?", [.integer(job.fileID)])
+                            hotUpdates.append(HotFileStatusUpdate(fileID: job.fileID, status: result.status, detail: result.detail))
                             continue
                         }
                         let contentID: Int64
@@ -504,9 +936,10 @@ extension SearchEngine {
                                 )
                             }
                         }
+                        let mtime = stamp.modified.timeIntervalSince1970
                         try database.execute(
                             "UPDATE files SET content_id=?,fingerprint=?,status=?,detail=?,indexed_at=?,indexed_mtime=?,mtime=?,size=? WHERE id=?",
-                            [.integer(contentID), .text(readResult.hash), .text(result.status.rawValue), result.detail.map(SQLValue.text) ?? .null, .real(now), .real(stamp.modified.timeIntervalSince1970), .real(stamp.modified.timeIntervalSince1970), .integer(stamp.size), .integer(job.fileID)]
+                            [.integer(contentID), .text(readResult.hash), .text(result.status.rawValue), result.detail.map(SQLValue.text) ?? .null, .real(now), .real(mtime), .real(mtime), .integer(stamp.size), .integer(job.fileID)]
                         )
                         if result.status == .needsOCR && !ocr {
                             try database.execute("UPDATE jobs SET phase='ocr',attempts=0,retry_at=0 WHERE file_id=?", [.integer(job.fileID)])
@@ -516,10 +949,20 @@ extension SearchEngine {
                         if let previousID = job.oldContentID, previousID != contentID {
                             try database.execute("DELETE FROM contents WHERE id=? AND NOT EXISTS(SELECT 1 FROM files WHERE content_id=?)", [.integer(previousID), .integer(previousID)])
                         }
+                        hotUpdates.append(HotFileStatusUpdate(
+                            fileID: job.fileID,
+                            status: result.status,
+                            detail: result.detail,
+                            indexedAt: now,
+                            indexedMtime: mtime,
+                            mtime: mtime
+                        ))
                     }
                 }
             }
         }
+
+        hotIndex.updateFileStatuses(sourceID: sourceID, updates: hotUpdates, dataVersion: try? database.dataVersion())
 
         for deniedID in permissionDeniedIDs {
             try revokeFile(deniedID)
@@ -564,32 +1007,29 @@ extension SearchEngine {
                 }
             }
             cursor = batch.last!.int("id")
-            await progress(IndexProgress(sourceID:sourceID,phase:"Indexing meaning · \(count) passages",discovered:discovered,processed:processed))
+            await progress(IndexProgress(sourceID: sourceID, phase: "Indexing meaning · \(count) passages", discovered: discovered, processed: processed))
             await Task.yield()
         }
     }
 
     func revokeFile(_ fileID: Int64) throws {
         try database.transaction {
-            try database.execute("UPDATE files SET content_id=NULL,fingerprint=NULL,status='denied',detail='Access revoked; cached content removed.' WHERE id=?",[.integer(fileID)])
-            try database.execute("DELETE FROM jobs WHERE file_id=?",[.integer(fileID)])
+            try database.execute("UPDATE files SET content_id=NULL,fingerprint=NULL,status='denied',detail='Access revoked; cached content removed.' WHERE id=?", [.integer(fileID)])
+            try database.execute("DELETE FROM jobs WHERE file_id=?", [.integer(fileID)])
             try cleanOrphans()
         }
         try database.purgeDeletedText()
+        hotIndex.markFileDenied(fileID, dataVersion: try? database.dataVersion())
     }
 
     private func revokeScope(_ sourceID: String, relative: String) throws {
         try database.transaction {
-            try database.execute("DELETE FROM folders WHERE source_id=? AND (relative_path=? OR substr(relative_path,1,length(?))=?)", [.text(sourceID), .text(relative), .text(relative+"/"), .text(relative+"/")])
-            try database.execute("UPDATE files SET content_id=NULL,fingerprint=NULL,status='denied',detail='Access revoked; cached content removed.' WHERE source_id=? AND substr(relative_path,1,length(?))=?",[.text(sourceID),.text(relative+"/"),.text(relative+"/")])
-            try database.execute("DELETE FROM jobs WHERE file_id IN (SELECT id FROM files WHERE source_id=? AND status='denied')",[.text(sourceID)])
+            try database.execute("DELETE FROM folders WHERE source_id=? AND (relative_path=? OR substr(relative_path,1,length(?))=?)", [.text(sourceID), .text(relative), .text(relative + "/"), .text(relative + "/")])
+            try database.execute("UPDATE files SET content_id=NULL,fingerprint=NULL,status='denied',detail='Access revoked; cached content removed.' WHERE source_id=? AND substr(relative_path,1,length(?))=?", [.text(sourceID), .text(relative + "/"), .text(relative + "/")])
+            try database.execute("DELETE FROM jobs WHERE file_id IN (SELECT id FROM files WHERE source_id=? AND status='denied')", [.text(sourceID)])
             try cleanOrphans()
         }
         try database.purgeDeletedText()
-    }
-
-    private func fileIO<T: Sendable>(_ operation: @escaping @Sendable () throws -> T) async throws -> T {
-        let worker = Task.detached(priority:.utility) { try operation() }
-        return try await withTaskCancellationHandler(operation:{ try await worker.value },onCancel:{ worker.cancel() })
+        try hotIndex.reloadSource(sourceID, from: database)
     }
 }

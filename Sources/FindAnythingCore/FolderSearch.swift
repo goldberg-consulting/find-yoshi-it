@@ -37,41 +37,16 @@ extension SearchResult {
 }
 
 extension SearchEngine {
-    /// Search directory names independently so document candidate limits never hide a folder.
+    /// Lock-free in-memory folder search that never blocks on SQLite or SearchEngine's actor.
+    public nonisolated func searchFoldersFast(_ request: SearchRequest) -> [SearchResult] {
+        hotIndex.searchFolders(request)
+    }
+
+    /// Search directory names from the hot in-memory metadata index (no unindexed SQL table scan).
     public func searchFolders(_ request: SearchRequest) throws -> [SearchResult] {
         guard request.includesFolders else { return [] }
-        let term = String(request.query.prefix(512)).trimmingCharacters(in: CharacterSet(charactersIn: " \"")).lowercased()
-        guard !term.isEmpty else { return [] }
-        var filters = ["s.paused=0", "instr(lower(d.name),?)>0"]
-        var args: [SQLValue] = [.text(term)]
-        let path = "CASE WHEN d.relative_path='' THEN s.path ELSE rtrim(s.path,'/') || '/' || d.relative_path END"
-        if let id = request.sourceID { filters.append("d.source_id=?"); args.append(.text(id)) }
-        if let prefix = request.folderPrefix {
-            filters.append("substr(\(path),1,length(?))=?")
-            args += [.text(prefix), .text(prefix)]
-        }
-        for component in SearchPresentation.dependencyDirectories where !SearchPresentation.explicitlyRequests(component, query: term) {
-            filters.append("instr(lower(\(path)) || '/',?)=0")
-            args.append(.text("/" + component + "/"))
-        }
-        return try database.withQueryBudget(seconds: 2) {
-            try database.rows("""
-                SELECT d.source_id,s.name,s.availability,\(path) AS full_path FROM folders d
-                JOIN sources s ON d.source_id=s.id WHERE \(filters.joined(separator:" AND "))
-                ORDER BY lower(d.name)=? DESC,instr(lower(d.name),?),length(d.name),full_path LIMIT 100
-                """, args + [.text(term), .text(term)]).compactMap {
-                    let fullPath = $0.string("full_path")
-                    if $0.string("availability") != "offline" {
-                        let url = URL(fileURLWithPath: fullPath, isDirectory: true)
-                        guard url.resolvingSymlinksInPath().path == url.standardizedFileURL.path,
-                              FileManager.default.isReadableFile(atPath: fullPath),
-                              let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isPackageKey]),
-                              values.isDirectory == true, values.isPackage != true else { return nil }
-                    }
-                    return .folder(path: fullPath, sourceID: $0.string("source_id"), sourceName: $0.string("name"),
-                            availability: SourceAvailability(rawValue: $0.string("availability")) ?? .offline, named: true)
-                }
-        }
+        try syncHotIndexIfNeeded()
+        return hotIndex.searchFolders(request)
     }
 }
 

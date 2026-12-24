@@ -52,6 +52,64 @@ struct ReadForIndexingResult: Sendable {
     var stamp: FileStamp
 }
 
+/// Precompiled exclusion matcher for fast O(1) directory and filename pruning during Phase 1 walks.
+struct ExclusionMatcher: Sendable {
+    let exactNames: Set<String>
+    let globNames: [String]
+    let pathPatterns: [String]
+
+    init(patterns: [String]) {
+        var exact = Set<String>()
+        var globs: [String] = []
+        var paths: [String] = []
+        for raw in patterns {
+            let pattern = raw.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            guard !pattern.isEmpty else { continue }
+            if pattern.contains("/") {
+                paths.append(pattern)
+            } else if pattern.contains("*") || pattern.contains("?") || pattern.contains("[") {
+                globs.append(pattern)
+            } else {
+                exact.insert(pattern)
+            }
+        }
+        self.exactNames = exact
+        self.globNames = globs
+        self.pathPatterns = paths
+    }
+
+    var isEmpty: Bool { exactNames.isEmpty && globNames.isEmpty && pathPatterns.isEmpty }
+
+    func matchesSingleName(_ name: String) -> Bool {
+        if exactNames.contains(name) { return true }
+        for glob in globNames where fnmatch(glob, name, 0) == 0 { return true }
+        return false
+    }
+
+    func matchesRelativePath(_ relative: String) -> Bool {
+        guard !isEmpty, !relative.isEmpty else { return false }
+        for pattern in pathPatterns {
+            if relative == pattern || relative.hasPrefix(pattern + "/") || fnmatch(pattern, relative, 0) == 0 { return true }
+        }
+        guard !exactNames.isEmpty || !globNames.isEmpty else { return false }
+        for component in relative.split(separator: "/") {
+            let name = String(component)
+            if exactNames.contains(name) { return true }
+            for glob in globNames where fnmatch(glob, name, 0) == 0 { return true }
+        }
+        return false
+    }
+
+    /// Fast check for a child whose parent `relativePrefix` was already verified not to be excluded.
+    func matchesChild(name: String, relativePath: String) -> Bool {
+        if matchesSingleName(name) { return true }
+        for pattern in pathPatterns {
+            if relativePath == pattern || relativePath.hasPrefix(pattern + "/") || fnmatch(pattern, relativePath, 0) == 0 { return true }
+        }
+        return false
+    }
+}
+
 enum LocalFiles {
     static let maximumFileBytes: Int64 = 64 * 1024 * 1024
     static let inlineMemoryLimit: Int64 = 8 * 1024 * 1024
@@ -73,11 +131,19 @@ enum LocalFiles {
         }
         return results
     }
-    static func list(_ directory: URL) throws -> [DirectoryEntry] {
+    static func list(_ directory: URL, excluding matcher: ExclusionMatcher? = nil, relativePrefix: String = "") throws -> [DirectoryEntry] {
         guard directory.resolvingSymlinksInPath().path == directory.standardizedFileURL.path else { throw DatabaseError(message:"A folder was redirected through a symbolic link. It was not scanned.") }
         let keys: Set<URLResourceKey> = [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey, .attributeModificationDateKey]
-        return try FileManager.default.contentsOfDirectory(at:directory,includingPropertiesForKeys:Array(keys)).map {
-            let values = try $0.resourceValues(forKeys:keys)
+        let urls = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: Array(keys))
+        var entries: [DirectoryEntry] = []
+        entries.reserveCapacity(urls.count)
+        for url in urls {
+            if let matcher, !matcher.isEmpty {
+                let name = url.lastPathComponent
+                let relative = relativePrefix.isEmpty ? name : relativePrefix + "/" + name
+                if matcher.matchesChild(name: name, relativePath: relative) { continue }
+            }
+            let values = try url.resourceValues(forKeys: keys)
             let isRegular = values.isRegularFile == true
             let isSymlink = values.isSymbolicLink == true
             let stamp: FileStamp?
@@ -89,19 +155,13 @@ enum LocalFiles {
             } else {
                 stamp = nil
             }
-            return DirectoryEntry(url:$0,isDirectory:values.isDirectory == true,isRegular:isRegular,isSymlink:isSymlink,stamp:stamp)
+            entries.append(DirectoryEntry(url: url, isDirectory: values.isDirectory == true, isRegular: isRegular, isSymlink: isSymlink, stamp: stamp))
         }
+        return entries
     }
 
     static func excluded(_ relative: String, patterns: [String]) -> Bool {
-        for raw in patterns {
-            let pattern = raw.trimmingCharacters(in:.whitespacesAndNewlines).trimmingCharacters(in:CharacterSet(charactersIn:"/"))
-            guard !pattern.isEmpty else { continue }
-            if pattern.contains("/") {
-                if relative == pattern || relative.hasPrefix(pattern+"/") || fnmatch(pattern,relative,0) == 0 { return true }
-            } else if relative.split(separator:"/").contains(where:{ fnmatch(pattern,String($0),0) == 0 }) { return true }
-        }
-        return false
+        ExclusionMatcher(patterns: patterns).matchesRelativePath(relative)
     }
 
     static func permissionError(_ error: Error) -> Bool {

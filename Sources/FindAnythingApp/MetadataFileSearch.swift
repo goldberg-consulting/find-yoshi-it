@@ -21,11 +21,23 @@ final class MetadataFileSearch {
         })
     }
 
-    private func run(_ request: SearchRequest, sources: [SourceRecord]) async -> [SearchResult] {
-        guard !Task.isCancelled, !request.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+    /// Spotlight fallback is only needed for local sources whose initial discovery has not finished yet.
+    nonisolated static func eligibleSources(for request: SearchRequest, sources: [SourceRecord]) -> [SourceRecord] {
+        guard !request.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               request.mode != .semantic else { return [] }
+        return sources.filter {
+            $0.kind != .network
+                && $0.availability != .offline
+                && $0.availability != .paused
+                && $0.lastScan == nil
+                && (request.sourceID == nil || request.sourceID == $0.id)
+        }
+    }
+
+    private func run(_ request: SearchRequest, sources: [SourceRecord]) async -> [SearchResult] {
+        guard !Task.isCancelled else { return [] }
         self.request = request
-        self.sources = sources.filter { $0.kind != .network && $0.availability != .offline && $0.availability != .paused && (request.sourceID == nil || request.sourceID == $0.id) }
+        self.sources = Self.eligibleSources(for: request, sources: sources)
         guard !self.sources.isEmpty else { return [] }
         return await withCheckedContinuation { continuation in
             self.continuation = continuation
@@ -34,20 +46,15 @@ final class MetadataFileSearch {
             // Results are still restricted to registered sources below.
             query.searchScopes = [NSMetadataQueryLocalComputerScope]
             let words = request.query.split(whereSeparator: \.isWhitespace).prefix(12).map(String.init)
-            func matches(_ attribute: String) -> NSPredicate {
-                let predicates = words.map { NSPredicate(format: "%K CONTAINS[cd] %@", attribute, $0) }
-                return predicates.count == 1 ? predicates[0] : NSCompoundPredicate(andPredicateWithSubpredicates: predicates)
-            }
-            let attributes = request.mode == .exact ? [NSMetadataItemFSNameKey] : [NSMetadataItemFSNameKey, "kMDItemTitle", "kMDItemTextContent"]
-            let channels = attributes.map(matches)
-            query.predicate = channels.count == 1 ? channels[0] : NSCompoundPredicate(orPredicateWithSubpredicates: channels)
+            let predicates = words.map { NSPredicate(format: "%K CONTAINS[cd] %@", NSMetadataItemFSNameKey, $0) }
+            query.predicate = predicates.count == 1 ? predicates[0] : NSCompoundPredicate(andPredicateWithSubpredicates: predicates)
             self.query = query
             observer = NotificationCenter.default.addObserver(forName: .NSMetadataQueryDidFinishGathering, object: query, queue: .main) { [weak self] _ in
                 Task { @MainActor [weak self] in self?.finish() }
             }
             guard query.start() else { finish(); return }
             timeout = Task { [weak self] in
-                do { try await Task.sleep(for: .milliseconds(700)) } catch { return }
+                do { try await Task.sleep(for: .milliseconds(150)) } catch { return }
                 self?.finish()
             }
         }
@@ -74,7 +81,7 @@ final class MetadataFileSearch {
         query?.disableUpdates()
         var candidates: [(String, String?)] = []
         if let query {
-            for index in 0..<min(query.resultCount, 200) {
+            for index in 0..<min(query.resultCount, 60) {
                 guard let item = query.result(at: index) as? NSMetadataItem,
                       let path = item.value(forAttribute: NSMetadataItemPathKey) as? String else { continue }
                 candidates.append((path, item.value(forAttribute: "kMDItemTitle") as? String))
@@ -105,7 +112,7 @@ final class MetadataFileSearch {
         let query = request.query.lowercased()
         let exact = query.trimmingCharacters(in: CharacterSet(charactersIn: "\" ")) == url.lastPathComponent.lowercased()
         let tokens = query.split { $0.isWhitespace || $0 == "/" || $0 == "\"" }
-        for component in SearchPresentation.dependencyDirectories where path.lowercased().split(separator: "/").contains(Substring(component)) {
+        for component in SearchPresentation.dependencyDirectories where relative.lowercased().split(separator: "/").contains(Substring(component)) {
             if !exact && !tokens.contains(Substring(component)) { return nil }
         }
         if ext == "node", !exact && !query.contains(".node") { return nil }
@@ -159,7 +166,7 @@ final class MetadataValidation {
         }
         Self.queue.addOperation(operation)
         timeout = Task { [weak self] in
-            do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
+            do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
             self?.resolve([])
         }
     }
