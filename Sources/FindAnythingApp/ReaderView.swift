@@ -6,6 +6,7 @@ struct ReaderView: View {
     @EnvironmentObject private var model: AppModel
     @Binding var showInspector: Bool
     @State private var previewMode = "passages"
+    @State private var markdownRenderMode: MarkdownRenderMode = .rendered
     @FocusState private var documentSearchFocused: Bool
     @State private var inspectorButtonHovered = false
 
@@ -14,11 +15,23 @@ struct ReaderView: View {
         return trimmed.isEmpty ? model.query : trimmed
     }
 
+    private var isSelectedResultMarkdown: Bool {
+        guard let result = model.selectedResult else { return false }
+        return MarkdownReaderSupport.isMarkdownFile(
+            fileExtension: result.fileExtension,
+            filename: result.filename,
+            isFolder: result.isFolder
+        )
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack {
+            HStack(spacing: 8) {
                 SectionEyebrow(text: "Evidence & context")
                 Spacer()
+                if isSelectedResultMarkdown {
+                    MarkdownModeToggle(mode: $markdownRenderMode)
+                }
                 Button {
                     withAnimation(.easeInOut(duration: 0.16)) { showInspector = false }
                 } label: {
@@ -176,7 +189,10 @@ struct ReaderView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(Palette.paper)
-        .onChange(of: model.selectedID) { _, _ in previewMode = "passages" }
+        .onChange(of: model.selectedID) { _, _ in
+            previewMode = "passages"
+            markdownRenderMode = .rendered
+        }
     }
 
     private func documentHeader(_ result: SearchResult) -> some View {
@@ -335,12 +351,18 @@ struct ReaderView: View {
                                 .font(.system(size: 11))
                                 .foregroundStyle(.secondary)
                         }
+                        let renderMarkdown = MarkdownReaderSupport.isMarkdownFile(
+                            fileExtension: result.fileExtension,
+                            filename: result.filename,
+                            isFolder: result.isFolder
+                        ) && markdownRenderMode == .rendered
                         ForEach(displayedPassages) { passage in
                             PassageCard(
                                 passage: passage,
                                 highlightQuery: activeHighlightQuery,
                                 selected: model.selectedPassageID == passage.id,
                                 canJumpToPage: passage.page != nil && result.fileExtension == "pdf" && result.availability != .offline,
+                                renderMarkdown: renderMarkdown,
                                 onSelectLocation: {
                                     model.selectedPassageID = passage.id
                                     if result.fileExtension == "pdf", result.availability != .offline {
@@ -441,6 +463,7 @@ private struct PassageCard: View {
     let highlightQuery: String
     let selected: Bool
     let canJumpToPage: Bool
+    var renderMarkdown: Bool = false
     let onSelectLocation: () -> Void
     let onCopy: () -> Void
 
@@ -482,11 +505,18 @@ private struct PassageCard: View {
                 .help("Copy passage with citation")
             }
 
-            Text(SearchHighlight.highlighted(passage.text, query: highlightQuery, fontSize: 12.5))
-                .font(.system(size: 12.5))
-                .lineSpacing(5)
-                .textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            if renderMarkdown {
+                MarkdownPassageView(
+                    text: passage.text,
+                    highlightQuery: highlightQuery
+                )
+            } else {
+                Text(SearchHighlight.highlighted(passage.text, query: highlightQuery, fontSize: 12.5))
+                    .font(.system(size: 12.5))
+                    .lineSpacing(5)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
         }
         .padding(14)
         .background(
