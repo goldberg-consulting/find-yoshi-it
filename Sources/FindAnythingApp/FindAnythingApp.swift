@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 final class ApplicationDelegate: NSObject, NSApplicationDelegate {
     var reopenLibrary: (() -> Void)?
@@ -103,6 +104,7 @@ struct LibraryView: View {
     @EnvironmentObject private var model: AppModel
     @FocusState private var searchFocused: Bool
     @SceneStorage("FindAnything.showInspector") private var showInspector = true
+    @State private var isWindowDropTargeted = false
 
     var body: some View {
         NavigationSplitView {
@@ -129,6 +131,20 @@ struct LibraryView: View {
                     .accessibilityHidden(!model.showHealth)
             }
             .background(Palette.canvas)
+            .overlay {
+                if isWindowDropTargeted && model.ready {
+                    FolderDropOverlay(compact: false)
+                }
+            }
+            .onDrop(of: [.fileURL], isTargeted: $isWindowDropTargeted) { providers in
+                guard model.ready else { return false }
+                FolderDropHandler.extractURLs(from: providers) { urls in
+                    Task { @MainActor in
+                        await model.handleDroppedFolders(urls)
+                    }
+                }
+                return true
+            }
         }
         .navigationSplitViewStyle(.balanced)
         .tint(Palette.accent)
@@ -208,7 +224,7 @@ func fileSymbol(_ extensionName: String) -> String {
     case "md", "txt", "rtf": return "doc.text"
     case "xlsx", "xls", "csv", "tsv": return "tablecells"
     case "pptx", "ppt": return "rectangle.on.rectangle"
-    case "jpg", "jpeg", "png", "heic", "tiff", "gif": return "photo"
+    case "jpg", "jpeg", "png", "webp", "heic", "tiff", "tif", "gif", "bmp": return "photo"
     case "swift", "py", "js", "ts", "json", "html", "css": return "chevron.left.forwardslash.chevron.right"
     default: return "doc"
     }
