@@ -1,50 +1,139 @@
 import Foundation
 import NaturalLanguage
 
-/// Encodes English passages with the Mac's available sentence model, without network requests.
+/// Encodes English passages and queries locally without network requests.
 ///
-/// Confine an instance to its owning actor. A missing system model disables encoding and leaves
-/// lexical search available. This initial encoder supports English; it is not a multilingual
-/// retrieval model. Persist `modelID` with every vector and rebuild when the identifier changes.
+/// Prefers Core ML `BAAI/bge-small-en-v1.5` (384-d) when local model assets are available,
+/// falling back gracefully to Apple's on-device `NLEmbedding` sentence model. Confine an
+/// instance to its owning actor. Persist `modelID` with every vector and rebuild automatically
+/// when switching models.
 ///
 /// The LSH helpers generate SQLite lookup keys for bounded approximate candidate retrieval.
 /// They do not scan a corpus or guarantee nearest-neighbor recall. Candidate limits, correlated
 /// embeddings, and quantization affect recall and must be measured on the actual document corpus.
 public final class SemanticEncoder {
+    public enum Backend: String, Sendable, Equatable {
+        case coreMLBGE
+        case appleNLEmbedding
+        case unavailable
+    }
+
+    internal let bgeModel: RetrievalEmbedding?
     private let embedding: NLEmbedding?
+    private let customEncode: ((String, Bool) -> [Float]?)?
     private static let maximumDimensions = 4_096
     private static let tableCount = 10
     private static let bitsPerTable = 12
     private static let probeBitCount = 8
     private static let magic: [UInt8] = [0x46, 0x41, 0x56, 0x31] // FAV1
 
-    /// Whether a compatible English sentence model is available on this Mac.
-    public var isAvailable: Bool { embedding != nil }
+    /// Active embedding backend for this encoder instance.
+    public let backend: Backend
 
-    /// Identifies the model, OS, quantization format, and bucket algorithm for safe rebuilds.
+    /// Vector dimensionality of the active backend, or 0 when unavailable.
+    public let dimension: Int
+
+    /// Human-readable description of the active local model.
+    public let modelDescription: String
+
+    /// Whether a compatible local semantic model is available on this Mac.
+    public var isAvailable: Bool { backend != .unavailable }
+
+    /// Stable identifier for the model, dimension, prompt format, and quantization format.
+    /// Excludes macOS point-release strings so routine OS updates do not invalidate stored vectors.
     public let modelID: String
 
-    /// Loads an available local English model without requesting a download.
-    public init() {
+    /// Loads Core ML BGE when configured/available, otherwise falls back to Apple `NLEmbedding`.
+    public init(modelDirectory: URL? = nil, preferCoreML: Bool = true) {
+        self.customEncode = nil
+        if preferCoreML, let bge = RetrievalEmbedding(directory: modelDirectory),
+           bge.dimension > 0, bge.dimension <= Self.maximumDimensions {
+            self.bgeModel = bge
+            self.embedding = nil
+            self.backend = .coreMLBGE
+            self.dimension = bge.dimension
+            self.modelID = "\(bge.modelID)-d\(bge.dimension)-title-v1-unit-i8-v1"
+            self.modelDescription = "Core ML BGE-small-en-v1.5 · \(bge.dimension)-d · entirely on this Mac"
+            return
+        }
+
+        self.bgeModel = nil
         let candidate = NLEmbedding.sentenceEmbedding(for: .english)
         if let candidate, candidate.dimension > 0, candidate.dimension <= Self.maximumDimensions {
-            embedding = candidate
+            self.embedding = candidate
+            self.backend = .appleNLEmbedding
+            self.dimension = candidate.dimension
+            self.modelID = "apple-nl-sentence-en-r\(candidate.revision)-d\(candidate.dimension)-title-v1-unit-i8-v1-lsh10x12-p8r3-v2"
+            self.modelDescription = "Apple sentence embeddings · English · entirely on this Mac"
         } else {
-            embedding = nil
+            self.embedding = nil
+            self.backend = .unavailable
+            self.dimension = 0
+            self.modelID = "apple-nl-sentence-en-runavailable-d0-title-v1-unit-i8-v1-lsh10x12-p8r3-v2"
+            self.modelDescription = "English sentence model unavailable; exact search works"
         }
-        let os = ProcessInfo.processInfo.operatingSystemVersionString
-        let revision = embedding.map { String($0.revision) } ?? "unavailable"
-        let dimension = embedding.map { String($0.dimension) } ?? "0"
-        modelID = "apple-nl-sentence-en-r\(revision)-d\(dimension)-\(os)-unit-i8-v1-lsh10x12-p8r3-v2"
     }
 
-    /// Returns a unit vector, or nil for unavailable models, empty input, or invalid output.
-    /// Input is bounded to 4,096 characters; callers should submit location-aware passages.
+    /// Internal initializer for deterministic testing of model selection and migration.
+    init(
+        backend: Backend,
+        modelID: String,
+        dimension: Int,
+        modelDescription: String = "Custom semantic model",
+        encodeHandler: @escaping (String, Bool) -> [Float]?
+    ) {
+        self.bgeModel = nil
+        self.embedding = nil
+        self.customEncode = encodeHandler
+        self.backend = backend
+        self.dimension = dimension
+        self.modelID = modelID
+        self.modelDescription = modelDescription
+    }
+
+    /// Formats a passage with optional document title/filename context for stronger semantic recall.
+    public static func formatPassage(_ text: String, title: String?) -> String {
+        let body = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !body.isEmpty else { return "" }
+        guard let cleanTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines), !cleanTitle.isEmpty else {
+            return body
+        }
+        return "title: \(cleanTitle)\n\(body)"
+    }
+
+    /// Returns a unit vector for a document passage, or nil for unavailable models or empty input.
     public func encode(_ text: String) -> [Float]? {
+        encode(text, query: false)
+    }
+
+    /// Returns a unit vector for either a passage (`query: false`) or search query (`query: true`).
+    public func encode(_ text: String, query: Bool) -> [Float]? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if let customEncode {
+            guard let raw = customEncode(trimmed, query) else { return nil }
+            return Self.normalized(raw)
+        }
+        if let bgeModel {
+            guard let raw = bgeModel.encode(trimmed, query: query) else { return nil }
+            return Self.normalized(raw)
+        }
         guard let embedding else { return nil }
-        let input = String(text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(4_096))
+        let input = String(trimmed.prefix(4_096))
         guard !input.isEmpty, let vector = embedding.vector(for: input) else { return nil }
         return Self.normalized(vector.map(Float.init))
+    }
+
+    /// Encodes a search query using asymmetric query prompting when backed by BGE.
+    public func encodeQuery(_ query: String) -> [Float]? {
+        encode(query, query: true)
+    }
+
+    /// Encodes a document passage with optional title/filename context (`"title: <filename>\n<passage>"`).
+    public func encodePassage(_ text: String, title: String? = nil) -> [Float]? {
+        let formatted = Self.formatPassage(text, title: title)
+        guard !formatted.isEmpty else { return nil }
+        return encode(formatted, query: false)
     }
 
     /// Stores a unit vector as a versioned header and one signed byte per dimension.

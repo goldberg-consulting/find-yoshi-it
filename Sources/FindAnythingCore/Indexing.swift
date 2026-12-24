@@ -31,7 +31,7 @@ private enum ExtractionOutcome: Sendable {
 private struct DirectoryListResult: Sendable {
     let relative: String
     let url: URL
-    let outcome: Result<[DirectoryEntry], Error>
+    let outcome: Result<[DirectoryEntry]?, Error>
 }
 
 private struct ExistingFileInfo {
@@ -63,6 +63,7 @@ private struct DiscoveryOutcome {
 private enum IndexingWorkers {
     static func listBatch(
         _ directories: [(relative: String, url: URL)],
+        root: URL,
         matcher: ExclusionMatcher,
         concurrency: Int
     ) async throws -> [DirectoryListResult] {
@@ -71,7 +72,7 @@ private enum IndexingWorkers {
             let item = directories[0]
             let worker = Task.detached(priority: .utility) { () -> DirectoryListResult in
                 do {
-                    let entries = try LocalFiles.list(item.url, excluding: matcher, relativePrefix: item.relative)
+                    let entries = try LocalFiles.listRespectingNoIndex(item.url, root: root, excluding: matcher, relativePrefix: item.relative)
                     return DirectoryListResult(relative: item.relative, url: item.url, outcome: .success(entries))
                 } catch {
                     return DirectoryListResult(relative: item.relative, url: item.url, outcome: .failure(error))
@@ -90,7 +91,7 @@ private enum IndexingWorkers {
                 group.addTask {
                     try Task.checkCancellation()
                     do {
-                        let entries = try LocalFiles.list(item.url, excluding: matcher, relativePrefix: item.relative)
+                        let entries = try LocalFiles.listRespectingNoIndex(item.url, root: root, excluding: matcher, relativePrefix: item.relative)
                         return (index, DirectoryListResult(relative: item.relative, url: item.url, outcome: .success(entries)))
                     } catch is CancellationError {
                         throw CancellationError()
@@ -403,7 +404,7 @@ extension SearchEngine {
                 (relative: relative, url: relative.isEmpty ? root : root.appendingPathComponent(relative, isDirectory: true))
             }
 
-            let listed = try await IndexingWorkers.listBatch(dirItems, matcher: matcher, concurrency: listConcurrency)
+            let listed = try await IndexingWorkers.listBatch(dirItems, root: root, matcher: matcher, concurrency: listConcurrency)
             try checkScan(sourceID)
 
             // Re-read exclusions in case settings changed while off-actor listing ran.
@@ -423,6 +424,10 @@ extension SearchEngine {
                     failedDirs.append((item.relative, error))
                     completedDirs.append(item.relative)
                 case .success(let entries):
+                    guard let entries else {
+                        completedDirs.append(item.relative)
+                        continue
+                    }
                     if !currentMatcher.matchesRelativePath(item.relative) {
                         foldersToUpsert.append((item.relative, item.url.lastPathComponent))
                     }
@@ -678,7 +683,7 @@ extension SearchEngine {
         let name = url.lastPathComponent
         let supported = !SearchPresentation.isDependencyPath(relative) && (DocumentExtractor.supportedExtensions.contains(ext) || ["readme", "license", "makefile", "dockerfile", "gemfile", ".gitignore"].contains(name.lowercased()))
         let changed = existing == nil || existing!.size != stamp.size || abs(existing!.mtime - mtime) > 0.000001 || abs(existing!.ctime - ctime) > 0.000001
-        let needsRetry = ["failed", "denied", "queued"].contains(existing?.status ?? "")
+        let needsRetry = ["failed", "denied", "queued"].contains(existing?.status ?? "") || (supported && existing?.status == "unsupported")
         let versionChanged = existing?.extractor.map { !$0.hasPrefix(DocumentExtractor.version + ":" + ext + ":") } ?? false
 
         if let existing, !changed && !verifyAll && !needsRetry && !versionChanged {
@@ -716,7 +721,7 @@ extension SearchEngine {
         var finalStatus = ContentStatus(rawValue: existing?.status ?? initialStatus) ?? .queued
         var finalDetail = existing?.detail ?? initialDetail
         if supported && (changed || verifyAll || needsRetry || versionChanged) {
-            if changed || verifyAll {
+            if changed || verifyAll || existing?.status == "unsupported" {
                 try database.execute("UPDATE files SET status='queued',detail=NULL WHERE id=?", [.integer(fileID)])
                 finalStatus = .queued
                 finalDetail = nil
@@ -977,12 +982,14 @@ extension SearchEngine {
         while true {
             try checkScan(sourceID)
             let batch = try database.rows("""
-                SELECT p.id,p.text FROM passages p WHERE p.id>? AND EXISTS(SELECT 1 FROM files f WHERE f.content_id=p.content_id AND f.source_id=? AND f.status<>'denied')
+                SELECT p.id, p.text,
+                    (SELECT f.name FROM files f WHERE f.content_id=p.content_id AND f.source_id=? AND f.status<>'denied' ORDER BY f.id LIMIT 1) AS file_name
+                FROM passages p WHERE p.id>? AND EXISTS(SELECT 1 FROM files f WHERE f.content_id=p.content_id AND f.source_id=? AND f.status<>'denied')
                 AND NOT EXISTS(SELECT 1 FROM vectors v WHERE v.passage_id=p.id AND v.model=?) ORDER BY p.id LIMIT 256
-                """, [.integer(cursor), .text(sourceID), .text(encoder.modelID)])
+                """, [.text(sourceID), .integer(cursor), .text(sourceID), .text(encoder.modelID)])
             guard !batch.isEmpty else { break }
-            let inputs = batch.map { EmbeddingInput(id: $0.int("id"), text: $0.string("text")) }
-            let encoded = try await EmbeddingWorkers.shared.encode(inputs)
+            let inputs = batch.map { EmbeddingInput(id: $0.int("id"), text: $0.string("text"), title: $0.optionalString("file_name")) }
+            let encoded = try await embeddingWorkers.encode(inputs, preferBoundedCoreMLConcurrency: encoder.backend == .coreMLBGE)
             try checkScan(sourceID)
             // Content can be removed or access revoked while workers run. Validate
             // ownership for the entire batch in one query before attaching vectors.

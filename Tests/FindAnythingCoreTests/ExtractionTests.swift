@@ -419,6 +419,313 @@ final class ExtractionTests: XCTestCase {
         }
     }
 
+    func test_newFormats_areRegisteredInSupportedAndDocumentExtensions() {
+        for ext in ["epub", "odt", "ods", "odp", "eml", "mbox"] {
+            XCTAssertTrue(DocumentExtractor.supportedExtensions.contains(ext), "Missing \(ext) in DocumentExtractor.supportedExtensions")
+            XCTAssertTrue(SearchPresentation.isDocument(extension: ext), "Missing \(ext) in SearchPresentation.documentExtensions")
+        }
+    }
+
+    func test_epub_when_validSpineExists_expects_orderedChaptersWithTitlesAndCoordinates() throws {
+        try withDirectory { directory in
+            let container = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+              <rootfiles>
+                <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+              </rootfiles>
+            </container>
+            """
+            let opf = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+              <manifest>
+                <item id="ch2" href="text/Chapter%202.xhtml" media-type="application/xhtml+xml"/>
+                <item id="ch1" href="text/ch1.xhtml" media-type="application/xhtml+xml"/>
+                <item id="css" href="styles/book.css" media-type="text/css"/>
+              </manifest>
+              <spine>
+                <itemref idref="ch1"/>
+                <itemref idref="ch2"/>
+              </spine>
+            </package>
+            """
+            let ch1 = """
+            <!DOCTYPE html>
+            <html xmlns="http://www.w3.org/1999/xhtml">
+              <head><title>Book Title</title><style>.hidden { display:none; }</style></head>
+              <body>
+                <h1>Origins &amp; Architecture</h1>
+                <script>ignoredScript()</script>
+                <p>First chapter explains local search engines.</p>
+              </body>
+            </html>
+            """
+            let ch2 = """
+            <!DOCTYPE html>
+            <html xmlns="http://www.w3.org/1999/xhtml">
+              <head><title>Deployment Notes</title></head>
+              <body>
+                <p>Second chapter covers resilient offline catalogs.</p>
+              </body>
+            </html>
+            """
+            let url = try deflatedArchive([
+                ("mimetype", "application/epub+zip"),
+                ("META-INF/container.xml", container),
+                ("OEBPS/content.opf", opf),
+                ("OEBPS/text/Chapter 2.xhtml", ch2),
+                ("OEBPS/text/ch1.xhtml", ch1),
+                ("OEBPS/styles/book.css", "body { color: black; }")
+            ], name: "handbook.epub", in: directory)
+
+            let result = try DocumentExtractor().extract(url: url, performOCR: false)
+            XCTAssertEqual(result.status, .indexed)
+            XCTAssertEqual(result.passages.count, 2)
+            XCTAssertEqual(result.passages[0].page, 1)
+            XCTAssertEqual(result.passages[0].location, "Chapter 1 · Origins & Architecture")
+            XCTAssertTrue(result.passages[0].text.contains("First chapter explains local search engines."))
+            XCTAssertFalse(result.passages[0].text.contains("ignoredScript"))
+            XCTAssertEqual(result.passages[1].page, 2)
+            XCTAssertEqual(result.passages[1].location, "Chapter 2 · Deployment Notes")
+            XCTAssertTrue(result.passages[1].text.contains("resilient offline catalogs"))
+
+            // Verify in-memory extraction path produces identical results.
+            let memoryResult = try DocumentExtractor().extract(data: try Data(contentsOf: url), fileName: "handbook.epub", performOCR: false)
+            XCTAssertEqual(memoryResult.passages, result.passages)
+        }
+    }
+
+    func test_epub_when_spineChapterMissing_expects_partialWithPreservedChapterNumbers() throws {
+        try withDirectory { directory in
+            let container = "<container><rootfiles><rootfile full-path=\"content.opf\" media-type=\"application/oebps-package+xml\"/></rootfiles></container>"
+            let opf = """
+            <package>
+              <manifest>
+                <item id="c1" href="missing.xhtml" media-type="application/xhtml+xml"/>
+                <item id="c2" href="ch2.xhtml" media-type="application/xhtml+xml"/>
+              </manifest>
+              <spine><itemref idref="c1"/><itemref idref="c2"/></spine>
+            </package>
+            """
+            let url = try archive([
+                ("META-INF/container.xml", container),
+                ("content.opf", opf),
+                ("ch2.xhtml", "<html><body><h1>Second Chapter</h1><p>Readable text.</p></body></html>")
+            ], name: "partial.epub", in: directory)
+            let result = try DocumentExtractor().extract(url: url, performOCR: false)
+            XCTAssertEqual(result.status, .partial)
+            XCTAssertEqual(result.passages.first?.page, 2)
+            XCTAssertEqual(result.passages.first?.location, "Chapter 2 · Second Chapter")
+        }
+    }
+
+    func test_odt_extractsParagraphsHeadingsWhitespaceAndDetectsEncryption() throws {
+        try withDirectory { directory in
+            let contentXML = """
+            <office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">
+              <office:automatic-styles><style:style xmlns:style="urn:style"/></office:automatic-styles>
+              <office:body>
+                <office:text>
+                  <text:h text:outline-level="1">Architecture Decision</text:h>
+                  <text:p>Use<text:s text:c="2"/>SQLite<text:tab/>with<text:line-break/>WAL mode.</text:p>
+                </office:text>
+              </office:body>
+            </office:document-content>
+            """
+            let url = try archive([("content.xml", contentXML)], name: "decision.odt", in: directory)
+            let result = try DocumentExtractor().extract(url: url, performOCR: false)
+            XCTAssertEqual(result.status, .indexed)
+            XCTAssertEqual(result.passages.map(\.text), ["Architecture Decision", "Use  SQLite\twith\nWAL mode."])
+            XCTAssertEqual(result.passages.map(\.location), ["Paragraph 1", "Paragraph 2"])
+
+            let lockedURL = try archive([
+                ("META-INF/manifest.xml", "<manifest><file-entry full-path=\"content.xml\"><encryption-data/></file-entry></manifest>"),
+                ("content.xml", "encrypted")
+            ], name: "locked.odt", in: directory)
+            let lockedResult = try DocumentExtractor().extract(url: lockedURL, performOCR: false)
+            XCTAssertEqual(lockedResult.status, .locked)
+        }
+    }
+
+    func test_ods_extractsSheetsHeadersFormulasAndSkipsRepeatedEmptyCells() throws {
+        try withDirectory { directory in
+            let contentXML = """
+            <office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">
+              <office:body>
+                <office:spreadsheet>
+                  <table:table table:name="Q4 Budget">
+                    <table:table-row>
+                      <table:table-cell><text:p>Category</text:p></table:table-cell>
+                      <table:table-cell><text:p>Amount</text:p></table:table-cell>
+                      <table:table-cell table:number-columns-repeated="1024"/>
+                    </table:table-row>
+                    <table:table-row>
+                      <table:table-cell><text:p>Infrastructure</text:p></table:table-cell>
+                      <table:table-cell table:formula="of:=SUM([.C2:.D2])" office:value="4500"><text:p>4500</text:p></table:table-cell>
+                    </table:table-row>
+                    <table:table-row table:number-rows-repeated="1048570">
+                      <table:table-cell table:number-columns-repeated="1024"/>
+                    </table:table-row>
+                  </table:table>
+                  <table:table table:name="Summary">
+                    <table:table-row>
+                      <table:table-cell><text:p>Approved by Finance</text:p></table:table-cell>
+                    </table:table-row>
+                  </table:table>
+                </office:spreadsheet>
+              </office:body>
+            </office:document-content>
+            """
+            let url = try archive([("content.xml", contentXML)], name: "budget.ods", in: directory)
+            let result = try DocumentExtractor().extract(url: url, performOCR: false)
+            XCTAssertEqual(result.status, .indexed)
+            XCTAssertEqual(result.passages.count, 2)
+            XCTAssertEqual(result.passages[0].sheet, "Q4 Budget")
+            XCTAssertEqual(result.passages[0].cell, "A2:B2")
+            XCTAssertTrue(result.passages[0].text.contains("Category | Amount"))
+            XCTAssertTrue(result.passages[0].text.contains("Infrastructure"))
+            XCTAssertTrue(result.passages[0].text.contains("=SUM([.C2:.D2])"))
+            XCTAssertTrue(result.passages[0].text.contains("4500"))
+            XCTAssertEqual(result.passages[1].sheet, "Summary")
+            XCTAssertTrue(result.passages[1].text.contains("Approved by Finance"))
+        }
+    }
+
+    func test_odp_extractsSlidesAndSpeakerNotesWithCoordinates() throws {
+        try withDirectory { directory in
+            let contentXML = """
+            <office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0" xmlns:presentation="urn:oasis:names:tc:opendocument:xmlns:presentation:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">
+              <office:body>
+                <office:presentation>
+                  <draw:page draw:name="page1">
+                    <draw:frame><draw:text-box><text:p>Quarterly Review</text:p><text:p>Indexing latency dropped 60%.</text:p></draw:text-box></draw:frame>
+                    <presentation:notes><draw:frame><draw:text-box><text:p>Mention SIMD cosine benchmark.</text:p></draw:text-box></draw:frame></presentation:notes>
+                  </draw:page>
+                  <draw:page draw:name="page2">
+                    <draw:frame><draw:text-box><text:p>Next Steps</text:p></draw:text-box></draw:frame>
+                  </draw:page>
+                </office:presentation>
+              </office:body>
+            </office:document-content>
+            """
+            let url = try archive([("content.xml", contentXML)], name: "review.odp", in: directory)
+            let result = try DocumentExtractor().extract(url: url, performOCR: false)
+            XCTAssertEqual(result.status, .indexed)
+            XCTAssertEqual(result.passages.map(\.location), ["Slide 1", "Slide 1 · speaker notes", "Slide 2"])
+            XCTAssertEqual(result.passages.map(\.page), [1, 1, 2])
+            XCTAssertTrue(result.passages[0].text.contains("Indexing latency dropped 60%"))
+            XCTAssertEqual(result.passages[1].text, "Mention SIMD cosine benchmark.")
+            XCTAssertEqual(result.passages[2].text, "Next Steps")
+        }
+    }
+
+    func test_eml_decodesHeadersMultipartQuotedPrintableBase64AndSkipsAttachments() throws {
+        try withDirectory { directory in
+            let boundary = "BOUNDARY_12345"
+            let base64Body = Data("Base64 addendum: disaster recovery plan approved.".utf8).base64EncodedString()
+            let eml = """
+            From: =?UTF-8?Q?Ren=C3=A9_Martin?= <rene@example.com>\r
+            To: team@example.com\r
+            Date: Thu, 24 Dec 2026 09:15:00 -0500\r
+            Subject: =?UTF-8?B?UmVsZWFzZSBTY2hlZHVsZSDigJQgUTM=?=\r
+            MIME-Version: 1.0\r
+            Content-Type: multipart/mixed; boundary="\(boundary)"\r
+            \r
+            --\(boundary)\r
+            Content-Type: multipart/alternative; boundary="ALT_99"\r
+            \r
+            --ALT_99\r
+            Content-Type: text/plain; charset="utf-8"\r
+            Content-Transfer-Encoding: quoted-printable\r
+            \r
+            Caf=C3=A9 meeting notes: we finalized the migra=\r
+            tion checklist.\r
+            --ALT_99\r
+            Content-Type: text/html; charset="utf-8"\r
+            \r
+            <html><body><p>HTML duplicate that should not duplicate plain text.</p></body></html>\r
+            --ALT_99--\r
+            --\(boundary)\r
+            Content-Type: text/plain; charset="utf-8"\r
+            Content-Transfer-Encoding: base64\r
+            \r
+            \(base64Body)\r
+            --\(boundary)\r
+            Content-Type: text/plain; name="ignored.txt"\r
+            Content-Disposition: attachment; filename="ignored.txt"\r
+            \r
+            AttachmentBodyShouldBeSkipped\r
+            --\(boundary)--\r
+            """
+            let url = try write(eml, name: "schedule.eml", in: directory)
+            let result = try DocumentExtractor().extract(url: url, performOCR: false)
+            XCTAssertEqual(result.status, .indexed)
+            let combined = result.passages.map(\.text).joined(separator: "\n")
+            XCTAssertEqual(result.passages.first?.location, "Email · Release Schedule — Q3")
+            XCTAssertTrue(combined.contains("Subject: Release Schedule — Q3"))
+            XCTAssertTrue(combined.contains("From: René Martin <rene@example.com>"))
+            XCTAssertTrue(combined.contains("To: team@example.com"))
+            XCTAssertTrue(combined.contains("Date: Thu, 24 Dec 2026 09:15:00 -0500"))
+            XCTAssertTrue(combined.contains("Café meeting notes: we finalized the migration checklist."))
+            XCTAssertTrue(combined.contains("Base64 addendum: disaster recovery plan approved."))
+            XCTAssertFalse(combined.contains("HTML duplicate"))
+            XCTAssertFalse(combined.contains("AttachmentBodyShouldBeSkipped"))
+
+            // Also verify HTML-only email falls back to htmlText decoding.
+            let htmlOnly = """
+            From: alerts@example.com
+            Subject: HTML Alert
+            Content-Type: text/html; charset="utf-8"
+
+            <html><head><style>.x{color:red;}</style></head><body><h1>System Status</h1><p>All &amp; every node healthy.</p></body></html>
+            """
+            let htmlURL = try write(htmlOnly, name: "alert.eml", in: directory)
+            let htmlResult = try DocumentExtractor().extract(url: htmlURL, performOCR: false)
+            XCTAssertEqual(htmlResult.status, .indexed)
+            let htmlCombined = htmlResult.passages.map(\.text).joined(separator: "\n")
+            XCTAssertTrue(htmlCombined.contains("System Status"))
+            XCTAssertTrue(htmlCombined.contains("All & every node healthy."))
+            XCTAssertFalse(htmlCombined.contains("color:red"))
+        }
+    }
+
+    func test_mbox_extractsMultipleMessagesWithCoordinatesAndUnescapesFrom() throws {
+        try withDirectory { directory in
+            let mbox = """
+            From alice@example.com Mon Dec 21 08:00:00 2026
+            From: Alice <alice@example.com>
+            To: Bob <bob@example.com>
+            Date: Mon, 21 Dec 2026 08:00:00 -0500
+            Subject: Storage Proposal
+
+            First message body.
+            >From the architecture review, we picked SQLite WAL.
+
+            From bob@example.com Tue Dec 22 10:30:00 2026
+            From: Bob <bob@example.com>
+            To: Alice <alice@example.com>
+            Date: Tue, 22 Dec 2026 10:30:00 -0500
+            Subject: Re: Storage Proposal
+            Content-Transfer-Encoding: quoted-printable
+
+            Second message confirms 100=25 agreement.
+            """
+            let url = try write(mbox, name: "archive.mbox", in: directory)
+            let result = try DocumentExtractor().extract(url: url, performOCR: false)
+            XCTAssertEqual(result.status, .indexed)
+            XCTAssertEqual(result.passages.count, 2)
+            XCTAssertEqual(result.passages[0].page, 1)
+            XCTAssertEqual(result.passages[0].line, 1)
+            XCTAssertEqual(result.passages[0].location, "Message 1 · Storage Proposal")
+            XCTAssertTrue(result.passages[0].text.contains("From the architecture review, we picked SQLite WAL."))
+            XCTAssertEqual(result.passages[1].page, 2)
+            XCTAssertEqual(result.passages[1].line, 10)
+            XCTAssertEqual(result.passages[1].location, "Message 2 · Re: Storage Proposal")
+            XCTAssertTrue(result.passages[1].text.contains("Second message confirms 100% agreement."))
+        }
+    }
+
     private func withDirectory(_ body: (URL) throws -> Void) throws {
         let directory = temporaryDirectory
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

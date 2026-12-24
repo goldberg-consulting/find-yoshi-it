@@ -214,8 +214,7 @@ extension SearchEngine {
                 }
             }
         }
-
-        if !request.namesOnly && (request.mode == .hybrid || request.mode == .semantic), let vector = encoder.encode(query) {
+        if !request.namesOnly && (request.mode == .hybrid || request.mode == .semantic), let vector = encoder.encodeQuery(query) {
             for (rank, entry) in try semanticCandidates(vector, request: contentRequest).enumerated() {
                 var value = entry.0.result
                 value.score = entry.1

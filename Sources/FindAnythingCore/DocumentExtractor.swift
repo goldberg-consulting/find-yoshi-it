@@ -15,7 +15,8 @@ public struct DocumentExtractor: Sendable {
     /// Extensions whose content can be read by the built-in local extractors.
     public static let supportedExtensions: Set<String> = [
         "txt", "text", "md", "markdown", "mdown", "csv", "tsv", "html", "htm", "rtf",
-        "pdf", "docx", "xlsx", "pptx", "png", "jpg", "jpeg", "tiff", "tif", "heic", "webp", "bmp",
+        "pdf", "docx", "xlsx", "pptx", "epub", "odt", "ods", "odp", "eml", "mbox",
+        "png", "jpg", "jpeg", "tiff", "tif", "heic", "webp", "bmp",
         "swift", "m", "mm", "h", "c", "cc", "cpp", "hpp", "py", "js", "jsx", "ts", "tsx",
         "json", "jsonl", "yaml", "yml", "xml", "toml", "ini", "cfg", "conf", "sh", "zsh", "bash",
         "rs", "go", "java", "kt", "rb", "php", "sql", "css", "scss", "log", "tex", "rst"
@@ -45,6 +46,15 @@ public struct DocumentExtractor: Sendable {
             case "docx", "xlsx", "pptx":
                 var archive = try OfficeArchive(url: url, size: size)
                 return try extractOffice(archive: &archive, kind: ext)
+            case "epub":
+                var archive = try OfficeArchive(url: url, size: size)
+                return try extractEPUB(archive: &archive)
+            case "odt", "ods", "odp":
+                var archive = try OfficeArchive(url: url, size: size)
+                return try extractOpenDocument(archive: &archive, kind: ext)
+            case "eml", "mbox":
+                let data = try boundedRead(url, limit: Limits.textBytes)
+                return try extractEmail(data: data, kind: ext)
             default:
                 let data = try boundedRead(url, limit: Limits.textBytes)
                 return try extractTextData(data, ext: ext)
@@ -78,6 +88,17 @@ public struct DocumentExtractor: Sendable {
             case "docx", "xlsx", "pptx":
                 var archive = try OfficeArchive(data: data)
                 return try extractOffice(archive: &archive, kind: ext)
+            case "epub":
+                var archive = try OfficeArchive(data: data)
+                return try extractEPUB(archive: &archive)
+            case "odt", "ods", "odp":
+                var archive = try OfficeArchive(data: data)
+                return try extractOpenDocument(archive: &archive, kind: ext)
+            case "eml", "mbox":
+                guard data.count <= Limits.textBytes else {
+                    throw ReadFailure.limit("Email exceeds the 8 MiB extraction limit.")
+                }
+                return try extractEmail(data: data, kind: ext)
             default:
                 guard data.count <= Limits.textBytes else {
                     throw ReadFailure.limit("Text or XML exceeds the 8 MiB extraction limit.")
@@ -1360,5 +1381,849 @@ private extension DocumentExtractor {
             index = html.index(after: index)
         }
         return result
+    }
+
+    func collapseBlankLines(_ text: String) -> String {
+        var lines: [String] = []
+        var previousBlank = true
+        text.enumerateLines { line, _ in
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty {
+                if !previousBlank {
+                    lines.append("")
+                    previousBlank = true
+                }
+            } else {
+                lines.append(trimmed)
+                previousBlank = false
+            }
+        }
+        while lines.last?.isEmpty == true { lines.removeLast() }
+        return lines.joined(separator: "\n")
+    }
+}
+
+// MARK: - EPUB Extraction
+
+private extension DocumentExtractor {
+    func extractEPUB(archive: inout OfficeArchive) throws -> ExtractionResult {
+        let containerData = try archive.read("META-INF/container.xml")
+        let containerWalker = XMLWalker()
+        var preferredOPF: String?
+        var fallbackOPF: String?
+        containerWalker.start = { _, name, attributes in
+            guard name == "rootfile", let fullPath = attributes["full-path"], !fullPath.isEmpty else { return }
+            if attributes["media-type"] == "application/oebps-package+xml" {
+                if preferredOPF == nil { preferredOPF = fullPath }
+            } else if fallbackOPF == nil {
+                fallbackOPF = fullPath
+            }
+        }
+        try containerWalker.parse(containerData)
+        guard let rawOPFPath = preferredOPF ?? fallbackOPF,
+              let opfPath = lookupArchiveEntry(resolveArchivePath(rawOPFPath, base: ""), in: archive) else {
+            throw ReadFailure.invalid("The EPUB container does not reference a readable OPF package.")
+        }
+
+        let opfBase: String
+        if let slash = opfPath.lastIndex(of: "/") {
+            opfBase = String(opfPath[..<slash])
+        } else {
+            opfBase = ""
+        }
+
+        struct ManifestItem {
+            let href: String
+            let mediaType: String
+        }
+        var manifest: [String: ManifestItem] = [:]
+        var spineIDs: [String] = []
+        let opfWalker = XMLWalker()
+        opfWalker.start = { _, name, attributes in
+            if name == "item", let id = attributes["id"], let href = attributes["href"] {
+                manifest[id] = ManifestItem(href: href, mediaType: (attributes["media-type"] ?? "").lowercased())
+            } else if name == "itemref", let idref = attributes["idref"] {
+                spineIDs.append(idref)
+            }
+        }
+        try opfWalker.parse(archive.read(opfPath))
+        guard !spineIDs.isEmpty else {
+            throw ReadFailure.invalid("The EPUB contains no readable chapters.")
+        }
+
+        var builder = PassageBuilder()
+        var missingChapters = false
+        var chapterNumber = 0
+        for idref in spineIDs.prefix(Limits.pages) {
+            try Task.checkCancellation()
+            guard !builder.full else { builder.limited = true; break }
+            guard let item = manifest[idref] else {
+                missingChapters = true
+                chapterNumber += 1
+                continue
+            }
+            let ext = (item.href as NSString).pathExtension.lowercased()
+            let isTextChapter = item.mediaType.isEmpty
+                || item.mediaType.contains("html")
+                || item.mediaType.contains("xml")
+                || ["xhtml", "html", "htm"].contains(ext)
+            guard isTextChapter else { continue }
+            chapterNumber += 1
+            let resolved = resolveArchivePath(item.href, base: opfBase)
+            guard let entryPath = lookupArchiveEntry(resolved, in: archive) else {
+                missingChapters = true
+                continue
+            }
+            do {
+                let raw = try decodeText(archive.read(entryPath))
+                let chapterTitle = try extractHTMLChapterTitle(raw)
+                let body = collapseBlankLines(try htmlText(raw))
+                guard !body.isEmpty else { continue }
+                let location = chapterTitle.map { "Chapter \(chapterNumber) · \($0)" } ?? "Chapter \(chapterNumber)"
+                builder.append(body, location: location, page: chapterNumber)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                missingChapters = true
+            }
+        }
+
+        if builder.passages.isEmpty && archive.entries["META-INF/encryption.xml"] != nil {
+            throw ReadFailure.locked("This EPUB is encrypted or DRM-protected.")
+        }
+        guard !builder.passages.isEmpty || !missingChapters else {
+            throw ReadFailure.invalid("The EPUB contains no readable chapters.")
+        }
+        builder.limited = builder.limited || opfWalker.stopped || missingChapters || spineIDs.count > Limits.pages
+        return builder.result(detail: missingChapters ? "Some EPUB chapters could not be extracted." : nil)
+    }
+
+    func resolveArchivePath(_ href: String, base: String) -> String {
+        let withoutFragment = href.split(separator: "#", maxSplits: 1).first.map(String.init) ?? href
+        let cleanHref = withoutFragment.split(separator: "?", maxSplits: 1).first.map(String.init) ?? withoutFragment
+        let combined: String
+        if cleanHref.hasPrefix("/") {
+            combined = String(cleanHref.dropFirst())
+        } else if base.isEmpty {
+            combined = cleanHref
+        } else {
+            combined = base + "/" + cleanHref
+        }
+        var parts: [String] = []
+        for component in combined.split(separator: "/") {
+            if component == ".." {
+                if !parts.isEmpty { parts.removeLast() }
+            } else if component != "." {
+                parts.append(String(component))
+            }
+        }
+        return parts.joined(separator: "/")
+    }
+
+    func lookupArchiveEntry(_ path: String, in archive: OfficeArchive) -> String? {
+        if archive.entries[path] != nil { return path }
+        if let decoded = path.removingPercentEncoding, decoded != path, archive.entries[decoded] != nil {
+            return decoded
+        }
+        return nil
+    }
+
+    func extractHTMLChapterTitle(_ html: String) throws -> String? {
+        for tag in ["h1", "h2", "title"] {
+            let openPattern = "<\(tag)(?:\\s[^>]*)?>([\\s\\S]*?)</\(tag)>"
+            guard let regex = try? NSRegularExpression(pattern: openPattern, options: [.caseInsensitive]) else { continue }
+            let ns = html as NSString
+            let searchRange = NSRange(location: 0, length: min(ns.length, 32_768))
+            if let match = regex.firstMatch(in: html, range: searchRange), match.numberOfRanges > 1 {
+                let inner = ns.substring(with: match.range(at: 1))
+                let plain = try htmlText(inner)
+                    .components(separatedBy: .whitespacesAndNewlines)
+                    .filter { !$0.isEmpty }
+                    .joined(separator: " ")
+                if !plain.isEmpty {
+                    return String(plain.prefix(80))
+                }
+            }
+        }
+        return nil
+    }
+}
+
+// MARK: - OpenDocument Extraction (.odt, .ods, .odp)
+
+private extension DocumentExtractor {
+    func extractOpenDocument(archive: inout OfficeArchive, kind: String) throws -> ExtractionResult {
+        if archive.entries["META-INF/manifest.xml"] != nil {
+            let manifestData = try archive.read("META-INF/manifest.xml")
+            let manifestText = String(decoding: manifestData, as: UTF8.self)
+            if manifestText.contains("encryption-data") {
+                throw ReadFailure.locked("This OpenDocument file requires a password.")
+            }
+        }
+        let contentData = try archive.read("content.xml")
+        var builder = PassageBuilder()
+        switch kind {
+        case "odt":
+            try extractODT(contentData, builder: &builder)
+        case "odp":
+            try extractODP(contentData, builder: &builder)
+        case "ods":
+            try extractODS(contentData, builder: &builder)
+        default:
+            break
+        }
+        return builder.result()
+    }
+
+    func extractODT(_ data: Data, builder: inout PassageBuilder) throws {
+        let walker = XMLWalker()
+        var inBody = false
+        var paragraphs: [String] = []
+        var stack: [Int] = []
+        walker.start = { walker, name, attributes in
+            if name == "body" { inBody = true; return }
+            guard inBody else { return }
+            if name == "p" || name == "h" {
+                guard paragraphs.count < 100_000 else { walker.stopped = true; return }
+                stack.append(paragraphs.count)
+                paragraphs.append("")
+            } else if let idx = stack.last {
+                if name == "s" {
+                    let count = min(64, max(1, Int(attributes["text:c"] ?? attributes["c"] ?? "1") ?? 1))
+                    paragraphs[idx] += String(repeating: " ", count: count)
+                } else if name == "tab" {
+                    paragraphs[idx] += "\t"
+                } else if name == "line-break" {
+                    paragraphs[idx] += "\n"
+                }
+            }
+        }
+        walker.text = { _, text in
+            guard inBody, let idx = stack.last else { return }
+            paragraphs[idx] += text
+        }
+        walker.end = { _, name in
+            if name == "body" { inBody = false; return }
+            if (name == "p" || name == "h") && !stack.isEmpty {
+                _ = stack.popLast()
+            }
+        }
+        try walker.parse(data)
+        for (index, paragraph) in paragraphs.enumerated() {
+            try Task.checkCancellation()
+            builder.append(paragraph, location: "Paragraph \(index + 1)")
+            if builder.full { builder.limited = true; break }
+        }
+        builder.limited = builder.limited || walker.stopped
+    }
+
+    func extractODP(_ data: Data, builder: inout PassageBuilder) throws {
+        struct SlideContent {
+            let number: Int
+            let body: [String]
+            let notes: [String]
+        }
+        let walker = XMLWalker()
+        var inBody = false
+        var inPage = false
+        var inNotes = false
+        var slideCount = 0
+        var slides: [SlideContent] = []
+        var currentBody: [String] = []
+        var currentNotes: [String] = []
+        var paragraphStack: [(isNote: Bool, index: Int)] = []
+
+        walker.start = { walker, name, attributes in
+            if name == "body" { inBody = true; return }
+            guard inBody else { return }
+            if name == "page" {
+                slideCount += 1
+                if slideCount > Limits.pages { walker.stopped = true; return }
+                inPage = true
+                inNotes = false
+                currentBody = []
+                currentNotes = []
+                paragraphStack = []
+                return
+            }
+            guard inPage else { return }
+            if name == "notes" { inNotes = true; return }
+            if name == "p" || name == "h" {
+                if inNotes {
+                    paragraphStack.append((true, currentNotes.count))
+                    currentNotes.append("")
+                } else {
+                    paragraphStack.append((false, currentBody.count))
+                    currentBody.append("")
+                }
+            } else if let top = paragraphStack.last {
+                let extra: String?
+                if name == "s" {
+                    let count = min(64, max(1, Int(attributes["text:c"] ?? attributes["c"] ?? "1") ?? 1))
+                    extra = String(repeating: " ", count: count)
+                } else if name == "tab" {
+                    extra = "\t"
+                } else if name == "line-break" {
+                    extra = "\n"
+                } else {
+                    extra = nil
+                }
+                if let extra {
+                    if top.isNote { currentNotes[top.index] += extra }
+                    else { currentBody[top.index] += extra }
+                }
+            }
+        }
+        walker.text = { _, text in
+            guard inPage, let top = paragraphStack.last else { return }
+            if top.isNote { currentNotes[top.index] += text }
+            else { currentBody[top.index] += text }
+        }
+        walker.end = { _, name in
+            if name == "body" { inBody = false; return }
+            if name == "notes" { inNotes = false; return }
+            if (name == "p" || name == "h") && !paragraphStack.isEmpty {
+                _ = paragraphStack.popLast()
+                return
+            }
+            if name == "page" && inPage {
+                slides.append(SlideContent(number: slideCount, body: currentBody, notes: currentNotes))
+                inPage = false
+                inNotes = false
+                paragraphStack = []
+            }
+        }
+        try walker.parse(data)
+        guard !slides.isEmpty else {
+            throw ReadFailure.invalid("The presentation contains no readable slides.")
+        }
+        for slide in slides {
+            try Task.checkCancellation()
+            let bodyText = slide.body
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+                .joined(separator: "\n")
+            if !bodyText.isEmpty {
+                builder.append(bodyText, location: "Slide \(slide.number)", page: slide.number)
+            }
+            let notesText = slide.notes
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+                .joined(separator: "\n")
+            if !notesText.isEmpty && !builder.full {
+                builder.append(notesText, location: "Slide \(slide.number) · speaker notes", page: slide.number)
+            }
+            if builder.full { builder.limited = true; break }
+        }
+        builder.limited = builder.limited || walker.stopped || slideCount > Limits.pages
+    }
+
+    func extractODS(_ data: Data, builder: inout PassageBuilder) throws {
+        struct SheetData {
+            let name: String
+            let cells: [(reference: String, text: String)]
+        }
+        let walker = XMLWalker()
+        var inBody = false
+        var sheets: [SheetData] = []
+        var totalCells = 0
+        var inTable = false
+        var currentSheetName = ""
+        var currentCells: [(reference: String, text: String)] = []
+        var rowNumber = 1
+        var rowRepeat = 1
+        var rowCells: [(column: Int, text: String)] = []
+        var colNumber = 1
+        var inCell = false
+        var colRepeat = 1
+        var cellFallbackValue = ""
+        var cellFormula = ""
+        var cellParagraphs: [String] = []
+        var inCellParagraph = false
+
+        walker.start = { walker, name, attributes in
+            if name == "body" { inBody = true; return }
+            guard inBody else { return }
+            if name == "table" {
+                guard sheets.count < Limits.pages else { walker.stopped = true; return }
+                inTable = true
+                currentSheetName = attributes["table:name"] ?? attributes["name"] ?? "Sheet \(sheets.count + 1)"
+                currentCells = []
+                rowNumber = 1
+                return
+            }
+            guard inTable else { return }
+            if name == "table-row" {
+                rowRepeat = max(1, Int(attributes["table:number-rows-repeated"] ?? attributes["number-rows-repeated"] ?? "1") ?? 1)
+                rowCells = []
+                colNumber = 1
+            } else if name == "table-cell" || name == "covered-table-cell" {
+                inCell = true
+                colRepeat = max(1, Int(attributes["table:number-columns-repeated"] ?? attributes["number-columns-repeated"] ?? "1") ?? 1)
+                cellFallbackValue = attributes["office:string-value"]
+                    ?? attributes["office:value"]
+                    ?? attributes["office:date-value"]
+                    ?? attributes["office:time-value"]
+                    ?? ""
+                cellFormula = attributes["table:formula"] ?? ""
+                cellParagraphs = []
+                inCellParagraph = false
+            } else if inCell {
+                if name == "p" || name == "h" {
+                    inCellParagraph = true
+                    cellParagraphs.append("")
+                } else if inCellParagraph, !cellParagraphs.isEmpty {
+                    let last = cellParagraphs.count - 1
+                    if name == "s" {
+                        let count = min(64, max(1, Int(attributes["text:c"] ?? attributes["c"] ?? "1") ?? 1))
+                        cellParagraphs[last] += String(repeating: " ", count: count)
+                    } else if name == "tab" {
+                        cellParagraphs[last] += "\t"
+                    } else if name == "line-break" {
+                        cellParagraphs[last] += "\n"
+                    }
+                }
+            }
+        }
+        walker.text = { _, text in
+            guard inCell, inCellParagraph, !cellParagraphs.isEmpty else { return }
+            cellParagraphs[cellParagraphs.count - 1] += text
+        }
+        walker.end = { walker, name in
+            if name == "body" { inBody = false; return }
+            guard inTable else { return }
+            if inCell && (name == "p" || name == "h") {
+                inCellParagraph = false
+            } else if name == "table-cell" || name == "covered-table-cell" {
+                inCell = false
+                inCellParagraph = false
+                let joined = cellParagraphs
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+                    .joined(separator: "\n")
+                var resolved = joined.isEmpty ? cellFallbackValue.trimmingCharacters(in: .whitespacesAndNewlines) : joined
+                if !cellFormula.isEmpty {
+                    let cleanedFormula = cellFormula.hasPrefix("of:") ? String(cellFormula.dropFirst(3)) : cellFormula
+                    if cleanedFormula.hasPrefix("=") {
+                        resolved = cleanedFormula + (resolved.isEmpty ? "" : " [saved value: \(resolved)]")
+                    }
+                }
+                if !resolved.isEmpty {
+                    let cappedRepeat = min(colRepeat, 256)
+                    for offset in 0..<cappedRepeat {
+                        let targetColumn = colNumber + offset
+                        guard targetColumn <= 16_384, totalCells < Limits.cells else {
+                            walker.stopped = true
+                            break
+                        }
+                        rowCells.append((targetColumn, resolved))
+                    }
+                }
+                colNumber = min(16_385, colNumber + colRepeat)
+            } else if name == "table-row" {
+                if !rowCells.isEmpty {
+                    let cappedRows = min(rowRepeat, 256)
+                    for r in 0..<cappedRows {
+                        let targetRow = rowNumber + r
+                        guard targetRow <= 1_048_576 else { break }
+                        for cell in rowCells {
+                            guard totalCells < Limits.cells else {
+                                walker.stopped = true
+                                break
+                            }
+                            let reference = spreadsheetColumn(cell.column) + String(targetRow)
+                            currentCells.append((reference, cell.text))
+                            totalCells += 1
+                        }
+                        if walker.stopped { break }
+                    }
+                }
+                rowNumber = min(1_048_577, rowNumber + rowRepeat)
+            } else if name == "table" {
+                sheets.append(SheetData(name: currentSheetName, cells: currentCells))
+                inTable = false
+            }
+        }
+        try walker.parse(data)
+        guard !sheets.isEmpty else {
+            throw ReadFailure.invalid("The spreadsheet contains no readable sheets.")
+        }
+        for sheet in sheets {
+            try Task.checkCancellation()
+            appendSpreadsheetRows(sheet.cells, sheetName: sheet.name, builder: &builder)
+            if builder.full { builder.limited = true; break }
+        }
+        builder.limited = builder.limited || walker.stopped
+    }
+}
+
+// MARK: - Email Extraction (.eml, .mbox)
+
+private extension DocumentExtractor {
+    struct ParsedEmail {
+        let subject: String
+        let from: String
+        let to: String
+        let date: String
+        let body: String
+
+        var formattedText: String {
+            var lines: [String] = []
+            if !subject.isEmpty { lines.append("Subject: \(subject)") }
+            if !from.isEmpty { lines.append("From: \(from)") }
+            if !to.isEmpty { lines.append("To: \(to)") }
+            if !date.isEmpty { lines.append("Date: \(date)") }
+            let headerBlock = lines.joined(separator: "\n")
+            if headerBlock.isEmpty { return body }
+            if body.isEmpty { return headerBlock }
+            return headerBlock + "\n\n" + body
+        }
+    }
+
+    func extractEmail(data: Data, kind: String) throws -> ExtractionResult {
+        guard !data.contains(0) else {
+            throw ReadFailure.invalid("The email file contains binary null bytes and is not readable RFC 5322 text.")
+        }
+        let raw: String
+        if let utf8 = String(data: data, encoding: .utf8) {
+            raw = utf8
+        } else if let latin1 = String(data: data, encoding: .isoLatin1) {
+            raw = latin1
+        } else {
+            throw ReadFailure.invalid("The email file could not be decoded as text.")
+        }
+
+        var builder = PassageBuilder()
+        if kind == "eml" {
+            let parsed = try parseEmailMessage(raw)
+            let label = parsed.subject.isEmpty ? "Email" : "Email · \(String(parsed.subject.prefix(80)))"
+            builder.append(parsed.formattedText, location: label)
+            return builder.result()
+        }
+
+        // .mbox archive
+        let messages = try splitMboxMessages(raw)
+        guard !messages.isEmpty else {
+            throw ReadFailure.invalid("The mailbox contains no readable messages.")
+        }
+        for (index, item) in messages.prefix(Limits.pages).enumerated() {
+            try Task.checkCancellation()
+            guard !builder.full else { builder.limited = true; break }
+            let parsed = try parseEmailMessage(item.raw)
+            let text = parsed.formattedText
+            guard !text.isEmpty else { continue }
+            let number = index + 1
+            let label = parsed.subject.isEmpty
+                ? "Message \(number)"
+                : "Message \(number) · \(String(parsed.subject.prefix(80)))"
+            builder.append(text, location: label, page: number, line: item.startLine)
+        }
+        builder.limited = builder.limited || messages.count > Limits.pages
+        return builder.result()
+    }
+
+    func splitMboxMessages(_ raw: String) throws -> [(startLine: Int, raw: String)] {
+        let normalized = raw.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+        let lines = normalized.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        var messages: [(startLine: Int, raw: String)] = []
+        var currentLines: [String] = []
+        var currentStartLine = 1
+        var sawEnvelope = false
+
+        func flushCurrent() {
+            guard !currentLines.isEmpty else { return }
+            let body = currentLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !body.isEmpty {
+                messages.append((currentStartLine, body))
+            }
+            currentLines.removeAll(keepingCapacity: true)
+        }
+
+        for (index, line) in lines.enumerated() {
+            if index % 4_096 == 0 { try Task.checkCancellation() }
+            if line.hasPrefix("From ") && line.dropFirst(5).contains(where: { !$0.isWhitespace }) {
+                if sawEnvelope {
+                    flushCurrent()
+                    if messages.count > Limits.pages { break }
+                }
+                sawEnvelope = true
+                currentStartLine = index + 1
+                continue
+            }
+            if sawEnvelope {
+                // Unescape mboxo/mboxrd ">From " lines inside message bodies.
+                if line.hasPrefix(">"), let rest = unescapeMboxFromLine(line) {
+                    currentLines.append(rest)
+                } else {
+                    currentLines.append(line)
+                }
+            }
+        }
+        if sawEnvelope && messages.count <= Limits.pages {
+            flushCurrent()
+        } else if !sawEnvelope {
+            let trimmed = normalized.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                messages.append((1, trimmed))
+            }
+        }
+        return messages
+    }
+
+    func unescapeMboxFromLine(_ line: String) -> String? {
+        var cursor = line.startIndex
+        while cursor < line.endIndex && line[cursor] == ">" {
+            cursor = line.index(after: cursor)
+        }
+        guard cursor > line.startIndex, line[cursor...].hasPrefix("From ") else { return nil }
+        return String(line.dropFirst())
+    }
+
+    func parseEmailMessage(_ raw: String) throws -> ParsedEmail {
+        let (headers, body) = splitEmailHeadersAndBody(raw)
+        let subject = decodeRFC2047(headers["subject"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let from = decodeRFC2047(headers["from"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let to = decodeRFC2047(headers["to"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let date = (headers["date"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let decodedBody = try extractEmailBody(headers: headers, body: body, depth: 0)
+        return ParsedEmail(subject: subject, from: from, to: to, date: date, body: decodedBody)
+    }
+
+    func splitEmailHeadersAndBody(_ raw: String) -> (headers: [String: String], body: String) {
+        let normalized = raw.replacingOccurrences(of: "\r\n", with: "\n")
+        let headerSection: String
+        let bodySection: String
+        if let separator = normalized.range(of: "\n\n") {
+            headerSection = String(normalized[..<separator.lowerBound])
+            bodySection = String(normalized[separator.upperBound...])
+        } else {
+            headerSection = normalized
+            bodySection = ""
+        }
+
+        var ordered: [(key: String, value: String)] = []
+        for line in headerSection.split(separator: "\n", omittingEmptySubsequences: false) {
+            if (line.hasPrefix(" ") || line.hasPrefix("\t")), !ordered.isEmpty {
+                let continuation = line.trimmingCharacters(in: .whitespaces)
+                if !continuation.isEmpty {
+                    ordered[ordered.count - 1].value += " " + continuation
+                }
+            } else if let colon = line.firstIndex(of: ":") {
+                let key = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+                let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+                if !key.isEmpty {
+                    ordered.append((key, value))
+                }
+            }
+        }
+        var map: [String: String] = [:]
+        for item in ordered {
+            if map[item.key] == nil {
+                map[item.key] = item.value
+            }
+        }
+        return (map, bodySection)
+    }
+
+    func extractEmailBody(headers: [String: String], body: String, depth: Int) throws -> String {
+        try Task.checkCancellation()
+        guard depth < 8 else { return "" }
+        let disposition = (headers["content-disposition"] ?? "").lowercased()
+        if disposition.hasPrefix("attachment") { return "" }
+
+        let contentType = parseContentType(headers["content-type"] ?? "")
+        if contentType.mimeType.hasPrefix("multipart/"), let boundary = contentType.boundary, !boundary.isEmpty {
+            let parts = splitMultipartParts(body, boundary: boundary)
+            if contentType.mimeType == "multipart/alternative" {
+                var plainParts: [String] = []
+                var htmlParts: [String] = []
+                var nestedParts: [String] = []
+                for part in parts {
+                    let (partHeaders, partBody) = splitEmailHeadersAndBody(part)
+                    let partType = parseContentType(partHeaders["content-type"] ?? "").mimeType
+                    let extracted = try extractEmailBody(headers: partHeaders, body: partBody, depth: depth + 1)
+                    guard !extracted.isEmpty else { continue }
+                    if partType == "text/html" {
+                        htmlParts.append(extracted)
+                    } else if partType.isEmpty || partType == "text/plain" {
+                        plainParts.append(extracted)
+                    } else {
+                        nestedParts.append(extracted)
+                    }
+                }
+                if !plainParts.isEmpty { return plainParts.joined(separator: "\n\n") }
+                if !nestedParts.isEmpty { return nestedParts.joined(separator: "\n\n") }
+                return htmlParts.joined(separator: "\n\n")
+            } else {
+                var collected: [String] = []
+                for part in parts {
+                    let (partHeaders, partBody) = splitEmailHeadersAndBody(part)
+                    let extracted = try extractEmailBody(headers: partHeaders, body: partBody, depth: depth + 1)
+                    if !extracted.isEmpty { collected.append(extracted) }
+                }
+                return collected.joined(separator: "\n\n")
+            }
+        }
+
+        let mime = contentType.mimeType
+        guard mime.isEmpty || mime == "text/plain" || mime == "text/html" else { return "" }
+
+        let encoding = (headers["content-transfer-encoding"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        let decodedData: Data
+        switch encoding {
+        case "base64":
+            decodedData = Data(base64Encoded: body, options: .ignoreUnknownCharacters) ?? Data(body.utf8)
+        case "quoted-printable":
+            decodedData = decodeQuotedPrintable(body, headerMode: false)
+        default:
+            decodedData = Data(body.utf8)
+        }
+
+        let text = decodeEmailCharset(decodedData, charset: contentType.charset)
+        if mime == "text/html" {
+            return collapseBlankLines(try htmlText(text))
+        }
+        return text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    func parseContentType(_ raw: String) -> (mimeType: String, boundary: String?, charset: String?) {
+        guard !raw.isEmpty else { return ("", nil, nil) }
+        let segments = raw.split(separator: ";").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        let mimeType = (segments.first ?? "").lowercased()
+        var boundary: String?
+        var charset: String?
+        for param in segments.dropFirst() {
+            guard let eq = param.firstIndex(of: "=") else { continue }
+            let key = param[..<eq].trimmingCharacters(in: .whitespaces).lowercased()
+            var value = param[param.index(after: eq)...].trimmingCharacters(in: .whitespaces)
+            if value.count >= 2 && value.first == "\"" && value.last == "\"" {
+                value = String(value.dropFirst().dropLast())
+            }
+            if key == "boundary" { boundary = value }
+            else if key == "charset" { charset = value.lowercased() }
+        }
+        return (mimeType, boundary, charset)
+    }
+
+    func splitMultipartParts(_ body: String, boundary: String) -> [String] {
+        let delimiter = "--" + boundary
+        let closing = delimiter + "--"
+        var parts: [String] = []
+        var current: [String] = []
+        var inPart = false
+        for line in body.split(separator: "\n", omittingEmptySubsequences: false).map(String.init) {
+            let trimmed = line.trimmingCharacters(in: CharacterSet(charactersIn: "\r"))
+            if trimmed == closing {
+                if inPart { parts.append(current.joined(separator: "\n")) }
+                break
+            }
+            if trimmed == delimiter {
+                if inPart { parts.append(current.joined(separator: "\n")) }
+                current = []
+                inPart = true
+                continue
+            }
+            if inPart {
+                current.append(line)
+            }
+        }
+        return parts
+    }
+
+    func decodeRFC2047(_ value: String) -> String {
+        guard value.contains("=?") else { return value }
+        guard let regex = try? NSRegularExpression(pattern: "=\\?([^?\\s]+)\\?([BbQq])\\?([^?\\s]*)\\?=") else {
+            return value
+        }
+        let ns = value as NSString
+        let matches = regex.matches(in: value, range: NSRange(location: 0, length: ns.length))
+        guard !matches.isEmpty else { return value }
+        var result = ""
+        var cursor = 0
+        var lastWasEncoded = false
+        for match in matches {
+            let betweenRange = NSRange(location: cursor, length: match.range.location - cursor)
+            let between = ns.substring(with: betweenRange)
+            if !(lastWasEncoded && between.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) {
+                result += between
+            }
+            let charset = ns.substring(with: match.range(at: 1))
+            let mode = ns.substring(with: match.range(at: 2)).lowercased()
+            let payload = ns.substring(with: match.range(at: 3))
+            let bytes: Data
+            if mode == "b" {
+                bytes = Data(base64Encoded: payload, options: .ignoreUnknownCharacters) ?? Data(payload.utf8)
+            } else {
+                bytes = decodeQuotedPrintable(payload, headerMode: true)
+            }
+            result += decodeEmailCharset(bytes, charset: charset)
+            cursor = NSMaxRange(match.range)
+            lastWasEncoded = true
+        }
+        if cursor < ns.length {
+            result += ns.substring(from: cursor)
+        }
+        return result
+    }
+
+    func decodeQuotedPrintable(_ input: String, headerMode: Bool) -> Data {
+        let bytes = Array(input.utf8)
+        var output = Data()
+        output.reserveCapacity(bytes.count)
+        var i = 0
+        while i < bytes.count {
+            let byte = bytes[i]
+            if headerMode && byte == 0x5F { // '_'
+                output.append(0x20)
+                i += 1
+                continue
+            }
+            if byte == 0x3D { // '='
+                if !headerMode && i + 2 < bytes.count && bytes[i + 1] == 0x0D && bytes[i + 2] == 0x0A {
+                    i += 3
+                    continue
+                }
+                if !headerMode && i + 1 < bytes.count && bytes[i + 1] == 0x0A {
+                    i += 2
+                    continue
+                }
+                if i + 2 < bytes.count,
+                   let hi = hexNibble(bytes[i + 1]),
+                   let lo = hexNibble(bytes[i + 2]) {
+                    output.append((hi << 4) | lo)
+                    i += 3
+                    continue
+                }
+            }
+            output.append(byte)
+            i += 1
+        }
+        return output
+    }
+
+    func hexNibble(_ byte: UInt8) -> UInt8? {
+        switch byte {
+        case 0x30...0x39: return byte - 0x30
+        case 0x41...0x46: return byte - 0x41 + 10
+        case 0x61...0x66: return byte - 0x61 + 10
+        default: return nil
+        }
+    }
+
+    func decodeEmailCharset(_ data: Data, charset: String?) -> String {
+        switch charset?.lowercased() {
+        case "iso-8859-1", "latin1", "latin-1":
+            return String(data: data, encoding: .isoLatin1) ?? String(decoding: data, as: UTF8.self)
+        case "windows-1252", "cp1252":
+            return String(data: data, encoding: .windowsCP1252) ?? String(decoding: data, as: UTF8.self)
+        case "utf-16", "utf-16le", "utf-16be":
+            return String(data: data, encoding: .utf16) ?? String(decoding: data, as: UTF8.self)
+        default:
+            if let utf8 = String(data: data, encoding: .utf8) { return utf8 }
+            if let win = String(data: data, encoding: .windowsCP1252) { return win }
+            return String(decoding: data, as: UTF8.self)
+        }
     }
 }

@@ -3,6 +3,13 @@ import Foundation
 struct EmbeddingInput: Sendable {
     let id: Int64
     let text: String
+    let title: String?
+
+    init(id: Int64, text: String, title: String? = nil) {
+        self.id = id
+        self.text = text
+        self.title = title
+    }
 }
 
 struct EncodedPassage: Sendable {
@@ -11,20 +18,25 @@ struct EncodedPassage: Sendable {
     let data: Data
 }
 
-/// Serial workers own independent NaturalLanguage models. The database actor
-/// stays available while they encode, and the pool size scales with CPU cores.
+/// Serial workers own independent embedding models (Core ML BGE or NaturalLanguage).
+/// The database actor stays available while they encode.
 struct EmbeddingWorkers: Sendable {
     static let shared = EmbeddingWorkers()
+    private static let coreMLWorkerLimit = 2
     private let workers: [EmbeddingWorker]
 
-    init(workerCount: Int = max(2, ProcessInfo.processInfo.activeProcessorCount / 2)) {
-        self.workers = (0..<max(1, workerCount)).map { _ in EmbeddingWorker() }
+    init(
+        workerCount: Int = max(2, ProcessInfo.processInfo.activeProcessorCount / 2),
+        encoderFactory: @escaping @Sendable () -> SemanticEncoder = { SemanticEncoder() }
+    ) {
+        self.workers = (0..<max(1, workerCount)).map { _ in EmbeddingWorker(encoderFactory: encoderFactory) }
     }
 
-    func encode(_ inputs: [EmbeddingInput]) async throws -> [EncodedPassage] {
+    func encode(_ inputs: [EmbeddingInput], preferBoundedCoreMLConcurrency: Bool = false) async throws -> [EncodedPassage] {
         guard !inputs.isEmpty else { return [] }
         try Task.checkCancellation()
-        let count = min(workers.count, inputs.count)
+        let poolLimit = preferBoundedCoreMLConcurrency ? min(Self.coreMLWorkerLimit, workers.count) : workers.count
+        let count = min(poolLimit, inputs.count)
         let chunkSize = (inputs.count + count - 1) / count
         return try await withThrowingTaskGroup(of: (Int, [EncodedPassage]).self) { group in
             for index in 0..<count {
@@ -48,17 +60,24 @@ struct EmbeddingWorkers: Sendable {
 }
 
 private actor EmbeddingWorker {
+    private let encoderFactory: @Sendable () -> SemanticEncoder
     private var encoder: SemanticEncoder?
+
+    init(encoderFactory: @escaping @Sendable () -> SemanticEncoder) {
+        self.encoderFactory = encoderFactory
+    }
 
     func encode(_ inputs: [EmbeddingInput]) throws -> [EncodedPassage] {
         guard !inputs.isEmpty else { return [] }
         try Task.checkCancellation()
-        if encoder == nil { encoder = SemanticEncoder() }
-        guard let encoder else { return [] }
+        if encoder == nil { encoder = encoderFactory() }
+        guard let encoder, encoder.isAvailable else { return [] }
         return try inputs.compactMap { input in
             try Task.checkCancellation()
-            guard let vector = encoder.encode(input.text) else { return nil }
-            return EncodedPassage(id: input.id, modelID: encoder.modelID, data: SemanticEncoder.pack(vector))
+            guard let vector = encoder.encodePassage(input.text, title: input.title) else { return nil }
+            let packed = SemanticEncoder.pack(vector)
+            guard !packed.isEmpty else { return nil }
+            return EncodedPassage(id: input.id, modelID: encoder.modelID, data: packed)
         }
     }
 }

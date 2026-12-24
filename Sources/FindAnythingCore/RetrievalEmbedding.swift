@@ -3,6 +3,8 @@ import Foundation
 
 /// Native, local BGE inference. Missing assets leave the existing index/search usable.
 public final class RetrievalEmbedding {
+    public static let embeddingDimension = 384
+    public var dimension: Int { Self.embeddingDimension }
     public let modelID: String
     public private(set) var lastError: String?
     private let model: MLModel
@@ -52,8 +54,8 @@ public final class RetrievalEmbedding {
             let provider = try MLDictionaryFeatureProvider(dictionary: ["input_ids": ids, "attention_mask": mask])
             prediction = try model.prediction(from: provider)
         } catch { lastError = error.localizedDescription; return nil }
-        guard let output = prediction.featureValue(for: "embedding")?.multiArrayValue, output.count == 384 else {
-            lastError = "Missing 384-dimensional output: " + prediction.featureNames.sorted().joined(separator: ",")
+        guard let output = prediction.featureValue(for: "embedding")?.multiArrayValue, output.count == Self.embeddingDimension else {
+            lastError = "Missing \(Self.embeddingDimension)-dimensional output: " + prediction.featureNames.sorted().joined(separator: ",")
             return nil
         }
         let raw = (0..<output.count).map { output[$0].floatValue }
