@@ -5,8 +5,9 @@ public actor SearchEngine {
     let database: Database
     public nonisolated let hotIndex: HotMetadataIndex
     let usesSharedHotIndex: Bool
-    let encoder = SemanticEncoder()
-    lazy var retrievalEmbedding = RetrievalEmbedding()
+    let encoder: SemanticEncoder
+    let embeddingWorkers: EmbeddingWorkers
+    var retrievalEmbedding: RetrievalEmbedding? { encoder.bgeModel }
     var activeScans = Set<String>()
     var pendingScanScopes: [String: [String]] = [:]
     var priorityScanScopes: [String: [String]] = [:]
@@ -16,8 +17,21 @@ public actor SearchEngine {
     var revokedFiles: [Int64: Date] = [:]
 
     public init(databaseURL: URL, readOnly: Bool = false, hotIndex: HotMetadataIndex? = nil, onAccessRevoked: (@Sendable (Int64) -> Void)? = nil) throws {
+        try self.init(databaseURL: databaseURL, readOnly: readOnly, hotIndex: hotIndex, encoder: SemanticEncoder(), embeddingWorkers: .shared, onAccessRevoked: onAccessRevoked)
+    }
+
+    init(
+        databaseURL: URL,
+        readOnly: Bool = false,
+        hotIndex: HotMetadataIndex? = nil,
+        encoder: SemanticEncoder,
+        embeddingWorkers: EmbeddingWorkers = .shared,
+        onAccessRevoked: (@Sendable (Int64) -> Void)? = nil
+    ) throws {
         self.onAccessRevoked = onAccessRevoked
         self.databaseURL = databaseURL
+        self.encoder = encoder
+        self.embeddingWorkers = embeddingWorkers
         self.database = try Database(url:databaseURL, readOnly: readOnly)
         if let hotIndex {
             self.hotIndex = hotIndex
@@ -220,7 +234,7 @@ public actor SearchEngine {
         let count = try database.rows("SELECT (SELECT COUNT(*) FROM files) AS files,(SELECT COUNT(*) FROM passages) AS passages,(SELECT COUNT(*) FROM vectors WHERE model=?) AS vectors",[.text(encoder.modelID)]).first!
         var bytes: Int64 = 0
         for path in [databaseURL.path,databaseURL.path+"-wal",databaseURL.path+"-shm"] { bytes += ((try? FileManager.default.attributesOfItem(atPath:path)[.size]) as? NSNumber)?.int64Value ?? 0 }
-        return IndexStatistics(files:Int(count.int("files")),passages:Int(count.int("passages")),vectors:Int(count.int("vectors")),databaseBytes:bytes,semanticAvailable:encoder.isAvailable,modelDescription:encoder.isAvailable ? "Apple sentence embeddings · English · entirely on this Mac" : "English sentence model unavailable; exact search works")
+        return IndexStatistics(files:Int(count.int("files")),passages:Int(count.int("passages")),vectors:Int(count.int("vectors")),databaseBytes:bytes,semanticAvailable:encoder.isAvailable,modelDescription:encoder.modelDescription)
     }
 
     func source(_ id: String) throws -> SourceRecord {

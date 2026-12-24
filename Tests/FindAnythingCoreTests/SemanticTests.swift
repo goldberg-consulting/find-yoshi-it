@@ -179,10 +179,177 @@ final class SemanticTests: XCTestCase {
         XCTAssertNil(encoder.encode(" \n\t "))
         let vector = try XCTUnwrap(encoder.encode("The project rejected the original database design."))
         XCTAssertFalse(vector.isEmpty)
+        XCTAssertEqual(vector.count, encoder.dimension)
         XCTAssertTrue(vector.allSatisfy(\.isFinite))
         XCTAssertEqual(SemanticEncoder.cosine(vector, vector), 1, accuracy: 0.000001)
-        XCTAssertTrue(encoder.modelID.contains("apple-nl-sentence-en-r"))
-        XCTAssertTrue(encoder.modelID.contains("lsh10x12-p8r3-v2"))
+        XCTAssertFalse(encoder.modelID.contains(ProcessInfo.processInfo.operatingSystemVersionString))
+        switch encoder.backend {
+        case .coreMLBGE:
+            XCTAssertEqual(encoder.dimension, 384)
+            XCTAssertTrue(encoder.modelID.contains("bge-small-en-v1.5-"))
+            XCTAssertTrue(encoder.modelID.contains("d384"))
+        case .appleNLEmbedding:
+            XCTAssertTrue(encoder.modelID.contains("apple-nl-sentence-en-r"))
+            XCTAssertTrue(encoder.modelID.contains("lsh10x12-p8r3-v2"))
+        case .unavailable:
+            XCTFail("Unavailable encoder should have been skipped")
+        }
+    }
+
+    func test_nlEmbeddingModelID_isStableAcrossOSUpdates() {
+        let first = SemanticEncoder(preferCoreML: false)
+        let second = SemanticEncoder(preferCoreML: false)
+        XCTAssertEqual(first.modelID, second.modelID)
+        XCTAssertFalse(
+            first.modelID.contains(ProcessInfo.processInfo.operatingSystemVersionString),
+            "NLEmbedding modelID must not embed operatingSystemVersionString"
+        )
+        XCTAssertTrue(first.modelID.contains("apple-nl-sentence-en-r"))
+        XCTAssertTrue(first.modelID.contains("title-v1"))
+    }
+
+    func test_missingBGEAssets_gracefullyFallBackToNLEmbedding() {
+        let missingDir = FileManager.default.temporaryDirectory.appendingPathComponent("missing-bge-\(UUID().uuidString)")
+        let encoder = SemanticEncoder(modelDirectory: missingDir, preferCoreML: true)
+        XCTAssertNotEqual(encoder.backend, .coreMLBGE)
+        if encoder.isAvailable {
+            XCTAssertEqual(encoder.backend, .appleNLEmbedding)
+            XCTAssertTrue(encoder.modelID.contains("apple-nl-sentence-en-r"))
+        }
+    }
+
+    func test_formatPassage_prependsTitleContextWhenPresent() {
+        XCTAssertEqual(
+            SemanticEncoder.formatPassage("  Quarterly revenue grew 18%.  ", title: "  Q3-Report.pdf "),
+            "title: Q3-Report.pdf\nQuarterly revenue grew 18%."
+        )
+        XCTAssertEqual(
+            SemanticEncoder.formatPassage("Quarterly revenue grew 18%.", title: nil),
+            "Quarterly revenue grew 18%."
+        )
+        XCTAssertEqual(
+            SemanticEncoder.formatPassage("Quarterly revenue grew 18%.", title: "   \n "),
+            "Quarterly revenue grew 18%."
+        )
+        XCTAssertEqual(SemanticEncoder.formatPassage("  \n\t ", title: "Q3-Report.pdf"), "")
+    }
+
+    func test_bge384Vector_FAV1PackingUnpackingAndSIMDCosine() throws {
+        var random = SeededRandom(seed: 384)
+        let bgeVector = (0..<384).map { _ in random.nextFloat() }
+        let packed = SemanticEncoder.pack(bgeVector)
+        XCTAssertEqual(packed.count, 12 + 384)
+        XCTAssertEqual(Array(packed.prefix(4)), [0x46, 0x41, 0x56, 0x31]) // FAV1
+        let decoded = SemanticEncoder.unpack(packed)
+        XCTAssertEqual(decoded.count, 384)
+        XCTAssertGreaterThan(SemanticEncoder.cosine(bgeVector, decoded), 0.9999)
+
+        // Verify SQLite exactVectorCandidates + C SIMD fy_packed_cosine_with_norm handles 384-d FAV1 blobs.
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("bge-simd-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let db = try Database(url: root.appendingPathComponent("vec.sqlite"))
+        try db.execute("INSERT INTO contents(id,fingerprint,extractor,status) VALUES(1,'fp1','1.0:md:text','indexed')")
+        try db.execute("INSERT INTO passages(id,content_id,ordinal,text,location) VALUES(1,1,0,'BGE passage','Line 1')")
+        let bgeModelID = "bge-small-en-v1.5-test-coreml-fp16-cls-query-v1-d384-title-v1-unit-i8-v1"
+        try db.execute("INSERT INTO vectors(passage_id,model,vector) VALUES(1,?,?)", [.text(bgeModelID), .blob(packed)])
+        let hits = try db.exactVectorCandidates(
+            "SELECT v.passage_id, p.content_id, v.vector FROM passages p JOIN vectors v ON v.passage_id=p.id WHERE v.model=?",
+            [.text(bgeModelID)],
+            query: bgeVector,
+            limit: 5
+        )
+        XCTAssertEqual(hits.count, 1)
+        XCTAssertEqual(hits[0].0, 1)
+        XCTAssertGreaterThan(hits[0].1, 0.999)
+    }
+
+    func test_searchEngine_encodesTitlePrefixedPassagesAndReembedsWhenSwitchingToBGE() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("model-switch-\(UUID().uuidString)")
+        let folder = root.appendingPathComponent("docs", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        try Data("Cloud migration rollback runbook for production clusters.".utf8)
+            .write(to: folder.appendingPathComponent("quarterly-plan.md"))
+        let dbURL = root.appendingPathComponent("index.sqlite")
+
+        // Phase 1: Index using Apple NLEmbedding (512-d or fallback custom 64-d NL backend).
+        let nlModelID = "apple-nl-sentence-en-r1-d64-title-v1-unit-i8-v1-lsh10x12-p8r3-v2"
+        let nlFactory: @Sendable () -> SemanticEncoder = {
+            SemanticEncoder(
+                backend: .appleNLEmbedding,
+                modelID: nlModelID,
+                dimension: 64,
+                modelDescription: "Apple sentence embeddings · English · entirely on this Mac"
+            ) { text, _ in
+                Self.deterministicVector(for: text, dimension: 64)
+            }
+        }
+        let nlEngine = try SearchEngine(
+            databaseURL: dbURL,
+            encoder: nlFactory(),
+            embeddingWorkers: EmbeddingWorkers(workerCount: 2, encoderFactory: nlFactory)
+        )
+        let source = try await nlEngine.addSource(url: folder)
+        try await nlEngine.scan(sourceID: source.id)
+
+        let db = try Database(url: dbURL)
+        let nlRows = try db.rows("SELECT model, length(vector) AS bytes FROM vectors")
+        XCTAssertEqual(nlRows.count, 1)
+        XCTAssertEqual(nlRows[0].string("model"), nlModelID)
+        XCTAssertEqual(nlRows[0].int("bytes"), 12 + 64)
+
+        // Phase 2: Switch to 384-d Core ML BGE encoder on the same database and rescan.
+        let recorded = RecordedEncodings()
+        let bgeModelID = "bge-small-en-v1.5-rev1-coreml-fp16-cls-query-v1-d384-title-v1-unit-i8-v1"
+        let bgeFactory: @Sendable () -> SemanticEncoder = {
+            SemanticEncoder(
+                backend: .coreMLBGE,
+                modelID: bgeModelID,
+                dimension: 384,
+                modelDescription: "Core ML BGE-small-en-v1.5 · 384-d · entirely on this Mac"
+            ) { text, isQuery in
+                recorded.record(text: text, isQuery: isQuery)
+                return Self.deterministicVector(for: isQuery ? "rollback" : text, dimension: 384)
+            }
+        }
+        let bgeEngine = try SearchEngine(
+            databaseURL: dbURL,
+            encoder: bgeFactory(),
+            embeddingWorkers: EmbeddingWorkers(workerCount: 2, encoderFactory: bgeFactory)
+        )
+        try await bgeEngine.scan(sourceID: source.id)
+
+        let bgeRows = try db.rows("SELECT model, length(vector) AS bytes FROM vectors")
+        XCTAssertEqual(bgeRows.count, 1)
+        XCTAssertEqual(bgeRows[0].string("model"), bgeModelID)
+        XCTAssertEqual(bgeRows[0].int("bytes"), 12 + 384)
+
+        // Verify passage was encoded with title/filename context.
+        let passages = recorded.snapshot().filter { !$0.isQuery }
+        XCTAssertTrue(
+            passages.contains { $0.text.hasPrefix("title: quarterly-plan.md\n") && $0.text.contains("Cloud migration rollback") },
+            "Expected passage to be encoded with title prefix, saw: \(passages.map(\.text))"
+        )
+
+        // Verify semantic search encodes query with query: true and retrieves the 384-d BGE vector.
+        let stats = try await bgeEngine.statistics()
+        XCTAssertEqual(stats.vectors, 1)
+        XCTAssertTrue(stats.modelDescription.contains("BGE-small-en-v1.5"))
+        let results = try await bgeEngine.search(SearchRequest(query: "production rollback", mode: .semantic, sourceID: source.id))
+        XCTAssertEqual(results.first?.filename, "quarterly-plan.md")
+        XCTAssertTrue(recorded.snapshot().contains { $0.isQuery && $0.text == "production rollback" })
+    }
+
+    private static func deterministicVector(for text: String, dimension: Int) -> [Float] {
+        var vector = [Float](repeating: 0.05, count: dimension)
+        for (idx, byte) in text.utf8.enumerated() {
+            vector[idx % dimension] += Float(byte) / 255.0
+        }
+        // Give shared positive bias on dim 0 so related queries score >= 0.30 in exactVectorCandidates.
+        vector[0] += 5.0
+        return vector
     }
 
     func test_realParaphraseCandidates_when_modelInstalled_expects_retrievedEvidence() throws {
@@ -251,5 +418,26 @@ private struct SeededRandom {
     mutating func nextFloat() -> Float {
         seed = seed &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
         return Float((seed >> 40) & 0xFF_FFFF) / Float(0xFF_FFFF) * 2 - 1
+    }
+}
+
+private final class RecordedEncodings: @unchecked Sendable {
+    struct Entry: Sendable {
+        let text: String
+        let isQuery: Bool
+    }
+    private let lock = NSLock()
+    private var entries: [Entry] = []
+
+    func record(text: String, isQuery: Bool) {
+        lock.lock()
+        entries.append(Entry(text: text, isQuery: isQuery))
+        lock.unlock()
+    }
+
+    func snapshot() -> [Entry] {
+        lock.lock()
+        defer { lock.unlock() }
+        return entries
     }
 }

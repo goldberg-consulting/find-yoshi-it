@@ -11,7 +11,7 @@ import FindAnythingCore
         let cases = input["cases"] as! [[String: String]]
         let documents = cases.map { $0["text"]! } + (input["distractors"] as! [String])
         guard let bge = RetrievalEmbedding() else { throw NSError(domain: "Local model assets unavailable", code: 1) }
-        let apple = SemanticEncoder()
+        let apple = SemanticEncoder(preferCoreML: false)
         var report: [String: Any] = [:]
         for native in [false, true] {
             let start = Date()

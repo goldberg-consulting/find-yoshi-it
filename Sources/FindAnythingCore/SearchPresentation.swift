@@ -8,7 +8,7 @@ public enum SearchPresentation {
     public static let documentExtensions: Set<String> = [
         "md", "markdown", "mdown", "txt", "text", "rtf", "rtfd", "pdf",
         "doc", "docx", "odt", "pages", "ppt", "pptx", "odp", "key", "keynote",
-        "xls", "xlsx", "xlsm", "ods", "numbers", "csv", "tsv", "epub"
+        "xls", "xlsx", "xlsm", "ods", "numbers", "csv", "tsv", "epub", "eml", "mbox"
     ]
     public static let dependencyDirectories = [".venv", "venv", "node_modules", ".node_modules", ".node"]
 

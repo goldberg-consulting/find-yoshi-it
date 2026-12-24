@@ -87,7 +87,9 @@ struct ExclusionMatcher: Sendable {
     }
 
     func matchesRelativePath(_ relative: String) -> Bool {
-        guard !isEmpty, !relative.isEmpty else { return false }
+        guard !relative.isEmpty else { return false }
+        if IgnoreRules.shouldIgnore(relativePath: relative) { return true }
+        guard !isEmpty else { return false }
         for pattern in pathPatterns {
             if relative == pattern || relative.hasPrefix(pattern + "/") || fnmatch(pattern, relative, 0) == 0 { return true }
         }
@@ -102,6 +104,7 @@ struct ExclusionMatcher: Sendable {
 
     /// Fast check for a child whose parent `relativePrefix` was already verified not to be excluded.
     func matchesChild(name: String, relativePath: String) -> Bool {
+        if IgnoreRules.shouldIgnoreFile(name: name) { return true }
         if matchesSingleName(name) { return true }
         for pattern in pathPatterns {
             if relativePath == pattern || relativePath.hasPrefix(pattern + "/") || fnmatch(pattern, relativePath, 0) == 0 { return true }
@@ -135,13 +138,28 @@ enum LocalFiles {
         guard directory.resolvingSymlinksInPath().path == directory.standardizedFileURL.path else { throw DatabaseError(message:"A folder was redirected through a symbolic link. It was not scanned.") }
         let keys: Set<URLResourceKey> = [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey, .attributeModificationDateKey]
         let urls = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: Array(keys))
+        return try buildDirectoryEntries(urls, keys: keys, excluding: matcher, relativePrefix: relativePrefix)
+    }
+
+    static func listRespectingNoIndex(_ directory: URL, root: URL, excluding matcher: ExclusionMatcher, relativePrefix: String) throws -> [DirectoryEntry]? {
+        if IgnoreRules.hasNoIndexAncestor(relativePath: relativePrefix, root: root) { return nil }
+        guard directory.resolvingSymlinksInPath().path == directory.standardizedFileURL.path else { throw DatabaseError(message:"A folder was redirected through a symbolic link. It was not scanned.") }
+        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey, .attributeModificationDateKey]
+        let urls = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: Array(keys))
+        if IgnoreRules.containsNoIndexMarker(entryNames: urls.map { $0.lastPathComponent }) { return nil }
+        return try buildDirectoryEntries(urls, keys: keys, excluding: matcher, relativePrefix: relativePrefix)
+    }
+
+    private static func buildDirectoryEntries(_ urls: [URL], keys: Set<URLResourceKey>, excluding matcher: ExclusionMatcher?, relativePrefix: String) throws -> [DirectoryEntry] {
         var entries: [DirectoryEntry] = []
         entries.reserveCapacity(urls.count)
         for url in urls {
-            if let matcher, !matcher.isEmpty {
-                let name = url.lastPathComponent
+            let name = url.lastPathComponent
+            if let matcher {
                 let relative = relativePrefix.isEmpty ? name : relativePrefix + "/" + name
                 if matcher.matchesChild(name: name, relativePath: relative) { continue }
+            } else if IgnoreRules.shouldIgnoreFile(name: name) {
+                continue
             }
             let values = try url.resourceValues(forKeys: keys)
             let isRegular = values.isRegularFile == true
