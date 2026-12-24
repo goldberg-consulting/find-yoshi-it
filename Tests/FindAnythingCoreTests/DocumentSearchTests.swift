@@ -77,4 +77,32 @@ final class DocumentSearchTests: XCTestCase {
         let denied = try await engine.searchDocument(fileID: file.fileID, query: "Acme Care")
         XCTAssertTrue(denied.passages.isEmpty)
     }
+
+    func testBGERerankFusionCombinesSemanticAndLexicalRanksViaRRF() throws {
+        let a = SearchResult(fileID: 1, sourceID: "s", sourceName: "s", filename: "a.md", path: "/a.md", fileExtension: "md", modifiedAt: Date(), score: 0.11)
+        let b = SearchResult(fileID: 2, sourceID: "s", sourceName: "s", filename: "b.md", path: "/b.md", fileExtension: "md", modifiedAt: Date(), score: 0.09)
+        let c = SearchResult(fileID: 3, sourceID: "s", sourceName: "s", filename: "c.md", path: "/c.md", fileExtension: "md", modifiedAt: Date(), score: 0.03)
+        let d = SearchResult(fileID: 4, sourceID: "s", sourceName: "s", filename: "d.md", path: "/d.md", fileExtension: "md", modifiedAt: Date(), score: 0.02)
+        // Candidate `a` is lexical #0 and semantic #1; `d` is lexical #3 and semantic #0.
+        // RRF preserves lexical rank so `a` stays #1 instead of letting raw semantic overwrite it,
+        // while `d` (semantic #0) still rises above `c` (lexical #2, semantic #3).
+        let fused = SearchEngine.fuseRerankScores(
+            candidates: [a, b, c, d],
+            semanticSimilarities: [1: 0.85, 2: 0.60, 3: 0.20, 4: 0.88]
+        )
+        XCTAssertEqual(fused.first?.fileID, 1)
+        let indexD = try XCTUnwrap(fused.firstIndex { $0.fileID == 4 })
+        let indexC = try XCTUnwrap(fused.firstIndex { $0.fileID == 3 })
+        XCTAssertLessThan(indexD, indexC)
+        XCTAssertEqual(fused.last?.fileID, 3)
+
+        // Filename-matched candidates stay ahead of content-only candidates after fusion.
+        var named = c
+        named.nameMatched = true
+        let fusedWithName = SearchEngine.fuseRerankScores(
+            candidates: [named, a, d],
+            semanticSimilarities: [3: 0.20, 1: 0.85, 4: 0.90]
+        )
+        XCTAssertEqual(fusedWithName.first?.fileID, 3)
+    }
 }

@@ -4,6 +4,7 @@ import Foundation
 import ImageIO
 import PDFKit
 import Vision
+import zlib
 
 /// Reads supported documents locally, returning bounded passages with source coordinates.
 /// Originals are never modified. Cancellation propagates; coverage failures become explicit results.
@@ -38,28 +39,15 @@ public struct DocumentExtractor: Sendable {
                 throw ReadFailure.limit("File exceeds the 64 MiB extraction limit.")
             }
             switch ext {
-            case "pdf": return try extractPDF(url, performOCR: performOCR)
+            case "pdf": return try extractPDF(document: PDFDocument(url: url), performOCR: performOCR)
             case "png", "jpg", "jpeg", "tiff", "tif", "heic", "webp", "bmp":
-                return try extractImage(url, performOCR: performOCR)
-            case "docx", "xlsx", "pptx": return try extractOffice(url, kind: ext, size: size)
+                return try extractImage(source: CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary), performOCR: performOCR)
+            case "docx", "xlsx", "pptx":
+                var archive = try OfficeArchive(url: url, size: size)
+                return try extractOffice(archive: &archive, kind: ext)
             default:
                 let data = try boundedRead(url, limit: Limits.textBytes)
-                let text: String
-                if ext == "rtf" {
-                    // RTF import is local. HTML deliberately uses our own reader to avoid remote resources.
-                    text = try NSAttributedString(data: data, options: [.documentType: NSAttributedString.DocumentType.rtf], documentAttributes: nil).string
-                } else {
-                    text = try decodeText(data)
-                }
-                try Task.checkCancellation()
-                if ext == "csv" || ext == "tsv" {
-                    return try extractDelimited(text, delimiter: ext == "tsv" ? "\t" : ",", name: ext.uppercased())
-                }
-                let isHTML = ext == "html" || ext == "htm"
-                let readable = isHTML ? try htmlText(text) : text
-                var builder = PassageBuilder()
-                try builder.appendLines(readable, markdown: ["md", "markdown", "mdown"].contains(ext), sourceLines: !isHTML && ext != "rtf")
-                return builder.result()
+                return try extractTextData(data, ext: ext)
             }
         } catch is CancellationError {
             throw CancellationError()
@@ -72,6 +60,60 @@ public struct DocumentExtractor: Sendable {
         }
     }
 
+    /// Extracts content directly from in-memory bytes (avoiding temporary copies for ordinary files).
+    func extract(data: Data, fileName: String, performOCR: Bool) throws -> ExtractionResult {
+        try Task.checkCancellation()
+        let ext = (fileName as NSString).pathExtension.lowercased()
+        guard Self.supportedExtensions.contains(ext) || Self.extensionlessNames.contains(fileName.lowercased()) else {
+            return ExtractionResult(passages: [], status: .unsupported, detail: "Content extraction is not available for this format.")
+        }
+        do {
+            guard data.count <= Limits.fileBytes else {
+                throw ReadFailure.limit("File exceeds the 64 MiB extraction limit.")
+            }
+            switch ext {
+            case "pdf": return try extractPDF(document: PDFDocument(data: data), performOCR: performOCR)
+            case "png", "jpg", "jpeg", "tiff", "tif", "heic", "webp", "bmp":
+                return try extractImage(source: CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary), performOCR: performOCR)
+            case "docx", "xlsx", "pptx":
+                var archive = try OfficeArchive(data: data)
+                return try extractOffice(archive: &archive, kind: ext)
+            default:
+                guard data.count <= Limits.textBytes else {
+                    throw ReadFailure.limit("Text or XML exceeds the 8 MiB extraction limit.")
+                }
+                return try extractTextData(data, ext: ext)
+            }
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch ReadFailure.locked(let message) {
+            return ExtractionResult(passages: [], status: .locked, detail: message)
+        } catch {
+            let nsError = error as NSError
+            let denied = nsError.domain == NSCocoaErrorDomain && nsError.code == CocoaError.fileReadNoPermission.rawValue
+            return ExtractionResult(passages: [], status: denied ? .denied : .failed, detail: error.localizedDescription)
+        }
+    }
+
+    private func extractTextData(_ data: Data, ext: String) throws -> ExtractionResult {
+        let text: String
+        if ext == "rtf" {
+            // RTF import is local. HTML deliberately uses our own reader to avoid remote resources.
+            text = try NSAttributedString(data: data, options: [.documentType: NSAttributedString.DocumentType.rtf], documentAttributes: nil).string
+        } else {
+            text = try decodeText(data)
+        }
+        try Task.checkCancellation()
+        if ext == "csv" || ext == "tsv" {
+            return try extractDelimited(text, delimiter: ext == "tsv" ? "\t" : ",", name: ext.uppercased())
+        }
+        let isHTML = ext == "html" || ext == "htm"
+        let readable = isHTML ? try htmlText(text) : text
+        var builder = PassageBuilder()
+        try builder.appendLines(readable, markdown: ["md", "markdown", "mdown"].contains(ext), sourceLines: !isHTML && ext != "rtf")
+        return builder.result()
+    }
+
     private static let extensionlessNames: Set<String> = ["readme", "license", "makefile", "dockerfile", "gemfile", ".gitignore"]
 }
 
@@ -81,7 +123,13 @@ private enum Limits {
     static let xmlTotalBytes = 32 * 1_024 * 1_024
     static let textCharacters = 4_000_000
     static let passages = 4_096
-    static let passageCharacters = 1_000
+    static let passageMin = 600
+    static let passageTarget = 800
+    static let passageCharacters = 900
+    static let passageOverlap = 100
+    static let rowBlockCharacters = 800
+    static let sparsePDFTextCharacters = 40
+    static let ocrConcurrency = 3
     static let pages = 1_000
     static let ocrPages = 100
     static let imageDimension = 2_400
@@ -120,7 +168,7 @@ private func decodeText(_ data: Data) throws -> String {
     return text
 }
 
-private struct PassageBuilder {
+struct PassageBuilder {
     var passages: [Passage] = []
     var limited = false
     private var characters = 0
@@ -132,12 +180,90 @@ private struct PassageBuilder {
         var start = clean.startIndex
         while start < clean.endIndex {
             guard !full else { limited = true; return }
-            let end = clean.index(start, offsetBy: min(Limits.passageCharacters, Limits.textCharacters - characters), limitedBy: clean.endIndex) ?? clean.endIndex
-            let part = String(clean[start..<end])
-            passages.append(Passage(text: part, location: location, page: page, line: line, sheet: sheet, cell: cell))
-            characters += part.count
-            start = end
+            let remainingBudget = Limits.textCharacters - characters
+            guard remainingBudget > 0 else { limited = true; return }
+            let maxLength = min(Limits.passageCharacters, remainingBudget)
+            let hardEnd = clean.index(start, offsetBy: maxLength, limitedBy: clean.endIndex) ?? clean.endIndex
+            let end = hardEnd == clean.endIndex ? hardEnd : splitBoundary(in: clean, start: start, hardEnd: hardEnd)
+            let part = String(clean[start..<end]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !part.isEmpty {
+                passages.append(Passage(text: part, location: location, page: page, line: line, sheet: sheet, cell: cell))
+                characters += part.count
+            }
+            if end >= clean.endIndex { break }
+            start = nextStartWithOverlap(in: clean, previousStart: start, end: end)
         }
+    }
+
+    private func splitBoundary(in text: String, start: String.Index, hardEnd: String.Index) -> String.Index {
+        let distance = text.distance(from: start, to: hardEnd)
+        let preferredMinOffset = min(Limits.passageMin, max(1, distance / 2))
+        let minIndex = text.index(start, offsetBy: preferredMinOffset, limitedBy: hardEnd) ?? start
+        let preferredWindow = minIndex..<hardEnd
+
+        if let range = text.range(of: "\n\n", options: .backwards, range: preferredWindow) {
+            return range.lowerBound
+        }
+        if let range = text.range(of: "\n", options: .backwards, range: preferredWindow) {
+            return range.lowerBound
+        }
+        if let sentenceEnd = lastSentenceBoundary(in: text, range: preferredWindow) {
+            return sentenceEnd
+        }
+        // Search for any word boundary (whitespace) from hardEnd back to start+1 so we never split mid-word when whitespace exists.
+        var cursor = hardEnd
+        while cursor > start {
+            cursor = text.index(before: cursor)
+            if text[cursor].isWhitespace {
+                return cursor > start ? cursor : hardEnd
+            }
+        }
+        return hardEnd
+    }
+
+    private func lastSentenceBoundary(in text: String, range: Range<String.Index>) -> String.Index? {
+        var cursor = range.upperBound
+        while cursor > range.lowerBound {
+            cursor = text.index(before: cursor)
+            let char = text[cursor]
+            if char == "." || char == "!" || char == "?" {
+                let after = text.index(after: cursor)
+                if after < text.endIndex && text[after].isWhitespace {
+                    return after
+                }
+            }
+        }
+        return nil
+    }
+
+    private func nextStartWithOverlap(in text: String, previousStart: String.Index, end: String.Index) -> String.Index {
+        let chunkLength = text.distance(from: previousStart, to: end)
+        guard chunkLength > Limits.passageOverlap else {
+            var next = end
+            while next < text.endIndex && text[next].isWhitespace { next = text.index(after: next) }
+            return next > previousStart ? next : end
+        }
+        let overlapStart = text.index(end, offsetBy: -Limits.passageOverlap, limitedBy: previousStart) ?? previousStart
+        // Snap overlap start forward to a clean word boundary if whitespace exists before `end`.
+        var snapped = overlapStart
+        var sawWhitespace = overlapStart > previousStart && text[text.index(before: overlapStart)].isWhitespace
+        if !sawWhitespace {
+            while snapped < end && !text[snapped].isWhitespace {
+                snapped = text.index(after: snapped)
+            }
+            if snapped < end {
+                sawWhitespace = true
+            }
+        }
+        if sawWhitespace {
+            while snapped < end && text[snapped].isWhitespace {
+                snapped = text.index(after: snapped)
+            }
+            if snapped < end && snapped > previousStart {
+                return snapped
+            }
+        }
+        return overlapStart > previousStart ? overlapStart : end
     }
 
     mutating func appendLines(_ text: String, markdown: Bool, sourceLines: Bool) throws {
@@ -156,7 +282,7 @@ private struct PassageBuilder {
             if Task.isCancelled { stoppedForCancellation = true; stop = true; return }
             lineNumber += 1
             let isHeading = markdown && lineText.hasPrefix("#")
-            if !buffer.isEmpty && (buffer.count + lineText.count + 1 > Limits.passageCharacters || isHeading) {
+            if !buffer.isEmpty && (buffer.count + lineText.count + 1 > Limits.passageTarget || isHeading) {
                 updated.append(buffer, location: location(lineNumber - 1), line: sourceLines ? firstLine : nil)
                 buffer = ""
             }
@@ -182,39 +308,109 @@ private struct PassageBuilder {
 }
 
 private extension DocumentExtractor {
-    func extractPDF(_ url: URL, performOCR: Bool) throws -> ExtractionResult {
-        guard let document = PDFDocument(url: url) else { throw ReadFailure.invalid("The PDF could not be read.") }
+    func extractPDF(document: PDFDocument?, performOCR: Bool) throws -> ExtractionResult {
+        guard let document else { throw ReadFailure.invalid("The PDF could not be read.") }
         guard !document.isLocked else { throw ReadFailure.locked("This PDF requires a password.") }
         guard document.pageCount > 0 else { throw ReadFailure.invalid("The PDF contains no readable pages.") }
         var builder = PassageBuilder()
         var missingPages = 0
         var ocrCount = 0
         var unreadablePages = 0
-        for index in 0..<min(document.pageCount, Limits.pages) {
+        let totalPages = min(document.pageCount, Limits.pages)
+
+        struct PageItem {
+            let pageNumber: Int
+            let text: String
+            let imageForOCR: CGImage?
+        }
+
+        var pageItems: [PageItem] = []
+        pageItems.reserveCapacity(totalPages)
+        for index in 0..<totalPages {
+            try Task.checkCancellation()
+            autoreleasepool {
+                guard let page = document.page(at: index) else { unreadablePages += 1; return }
+                let text = page.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let needsRecognition = text.isEmpty || (text.count < Limits.sparsePDFTextCharacters && PDFImageDetector().containsImages(page))
+                if needsRecognition {
+                    if performOCR && ocrCount < Limits.ocrPages {
+                        ocrCount += 1
+                        if let image = renderPDFPage(page) {
+                            pageItems.append(PageItem(pageNumber: index + 1, text: text, imageForOCR: image))
+                        } else {
+                            unreadablePages += 1
+                            if !text.isEmpty {
+                                pageItems.append(PageItem(pageNumber: index + 1, text: text, imageForOCR: nil))
+                            }
+                        }
+                    } else {
+                        missingPages += 1
+                        if !text.isEmpty {
+                            pageItems.append(PageItem(pageNumber: index + 1, text: text, imageForOCR: nil))
+                        }
+                    }
+                } else if !text.isEmpty {
+                    pageItems.append(PageItem(pageNumber: index + 1, text: text, imageForOCR: nil))
+                }
+            }
+        }
+
+        // Run Vision OCR concurrently across up to 3 workers when multiple pages need OCR.
+        let ocrIndices = pageItems.indices.filter { pageItems[$0].imageForOCR != nil }
+        var ocrResults = [Int: Result<String, Error>]()
+        if ocrIndices.count == 1, let idx = ocrIndices.first, let image = pageItems[idx].imageForOCR {
+            do { ocrResults[idx] = .success(try recognize(image)) }
+            catch is CancellationError { throw CancellationError() }
+            catch { ocrResults[idx] = .failure(error) }
+        } else if ocrIndices.count > 1 {
+            let semaphore = DispatchSemaphore(value: Limits.ocrConcurrency)
+            let group = DispatchGroup()
+            let lock = NSLock()
+            let queue = DispatchQueue.global(qos: .utility)
+            for idx in ocrIndices {
+                try Task.checkCancellation()
+                guard let image = pageItems[idx].imageForOCR else { continue }
+                semaphore.wait()
+                group.enter()
+                queue.async {
+                    defer {
+                        semaphore.signal()
+                        group.leave()
+                    }
+                    let outcome: Result<String, Error>
+                    do {
+                        outcome = .success(try self.recognize(image))
+                    } catch {
+                        outcome = .failure(error)
+                    }
+                    lock.lock()
+                    ocrResults[idx] = outcome
+                    lock.unlock()
+                }
+            }
+            group.wait()
+            try Task.checkCancellation()
+        }
+
+        for (idx, item) in pageItems.enumerated() {
             try Task.checkCancellation()
             guard !builder.full else { builder.limited = true; break }
-            do {
-                try autoreleasepool {
-                    guard let page = document.page(at: index) else { unreadablePages += 1; return }
-                    let text = page.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                    if !text.isEmpty {
-                        builder.append(text, location: "Page \(index + 1)", page: index + 1)
-                    }
-                    let needsRecognition = text.isEmpty || PDFImageDetector().containsImages(page)
-                    if needsRecognition {
-                        if performOCR && ocrCount < Limits.ocrPages {
-                            ocrCount += 1
-                            guard let image = renderPDFPage(page) else { unreadablePages += 1; return }
-                            let recognized = try recognize(image)
-                            // Keep embedded text authoritative and append newly recognized image text.
-                            let additional = recognized.split(separator: "\n").filter { !text.contains($0) }.joined(separator: "\n")
-                            builder.append(additional, location: "Page \(index + 1) · OCR", page: index + 1)
-                        } else { missingPages += 1 }
-                    }
+            if !item.text.isEmpty {
+                builder.append(item.text, location: "Page \(item.pageNumber)", page: item.pageNumber)
+            }
+            if let outcome = ocrResults[idx] {
+                switch outcome {
+                case .success(let recognized):
+                    // Keep embedded text authoritative and append newly recognized image text.
+                    let additional = recognized.split(separator: "\n").filter { !item.text.contains($0) }.joined(separator: "\n")
+                    builder.append(additional, location: "Page \(item.pageNumber) · OCR", page: item.pageNumber)
+                case .failure(let error):
+                    if error is CancellationError { throw CancellationError() }
+                    unreadablePages += 1
                 }
-            } catch is CancellationError { throw CancellationError() }
-            catch { unreadablePages += 1 }
+            }
         }
+
         builder.limited = builder.limited || document.pageCount > Limits.pages || unreadablePages > 0 || (performOCR && missingPages > 0)
         if missingPages > 0 && !performOCR && !builder.limited {
             return ExtractionResult(passages: builder.passages, status: .needsOCR, detail: "\(missingPages) page(s) contain images or have no embedded text. Enable OCR to recognize scanned content.")
@@ -226,9 +422,9 @@ private extension DocumentExtractor {
         return builder.result(detail: builder.passages.isEmpty ? "No readable text was found in the PDF." : nil)
     }
 
-    func extractImage(_ url: URL, performOCR: Bool) throws -> ExtractionResult {
+    func extractImage(source: CGImageSource?, performOCR: Bool) throws -> ExtractionResult {
         guard performOCR else { return ExtractionResult(passages: [], status: .needsOCR, detail: "Enable OCR to recognize text in this image.") }
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary) else {
+        guard let source else {
             throw ReadFailure.invalid("The image could not be decoded.")
         }
         var builder = PassageBuilder()
@@ -376,39 +572,96 @@ private final class PDFImageDetector {
     }
 }
 
-// Only central-directory entries with conservative sizes are ever passed to unzip.
-// Output is streamed through a bounded pipe, with cancellation and a per-entry deadline.
-private struct OfficeArchive {
-    struct Entry { let name: String; let bytes: Int }
-    let url: URL
+// Central-directory entries with conservative sizes are decompressed in-process via zlib.
+struct OfficeArchive {
+    struct Entry {
+        let name: String
+        let compressionMethod: UInt16
+        let crc32: UInt32
+        let compressedSize: Int
+        let uncompressedSize: Int
+        let localHeaderOffset: Int
+    }
+
+    private final class Source {
+        let size: Int
+        private let data: Data?
+        private let handle: FileHandle?
+
+        init(data: Data) {
+            self.size = data.count
+            self.data = data
+            self.handle = nil
+        }
+
+        init(url: URL, size: Int) throws {
+            self.size = size
+            self.data = nil
+            self.handle = try FileHandle(forReadingFrom: url)
+        }
+
+        deinit {
+            try? handle?.close()
+        }
+
+        func read(offset: Int, length: Int) throws -> Data {
+            guard offset >= 0, length >= 0, offset <= size, length <= size - offset else {
+                throw ReadFailure.invalid("The Office archive offsets are out of bounds.")
+            }
+            if length == 0 { return Data() }
+            if let data {
+                return data.subdata(in: offset..<(offset + length))
+            }
+            guard let handle else { throw ReadFailure.invalid("The Office archive source is unavailable.") }
+            try handle.seek(toOffset: UInt64(offset))
+            let chunk = try handle.read(upToCount: length) ?? Data()
+            guard chunk.count == length else {
+                throw ReadFailure.invalid("The Office archive is truncated.")
+            }
+            return chunk
+        }
+    }
+
+    private let source: Source
     let entries: [String: Entry]
     private var expandedBytes = 0
 
     init(url: URL, size: Int) throws {
-        self.url = url
-        let handle = try FileHandle(forReadingFrom: url)
-        defer { try? handle.close() }
-        let prefix = try handle.read(upToCount: 8) ?? Data()
+        try self.init(source: try Source(url: url, size: size))
+    }
+
+    init(data: Data) throws {
+        try self.init(source: Source(data: data))
+    }
+
+    private init(source: Source) throws {
+        self.source = source
+        let size = source.size
+        let prefix = try source.read(offset: 0, length: min(8, size))
         if prefix.starts(with: [0xD0, 0xCF, 0x11, 0xE0]) { throw ReadFailure.locked("This Office document is encrypted or uses a legacy container.") }
         guard size >= 22 else { throw ReadFailure.invalid("The Office archive is incomplete.") }
         let tailSize = min(size, 65_557)
-        try handle.seek(toOffset: UInt64(size - tailSize))
-        let tail = try handle.read(upToCount: tailSize) ?? Data()
+        let tail = try source.read(offset: size - tailSize, length: tailSize)
         guard tail.count >= 22 else { throw ReadFailure.invalid("The Office archive is incomplete.") }
         let end = stride(from: tail.count - 22, through: 0, by: -1).first {
             tail.u32($0) == 0x06054B50 && $0 + 22 + Int(tail.u16($0 + 20)) == tail.count
         }
         guard let end, tail.u16(end + 4) == 0, tail.u16(end + 6) == 0,
               tail.u16(end + 8) == tail.u16(end + 10) else { throw ReadFailure.invalid("The Office ZIP directory is invalid or spans multiple disks.") }
-        let entryCount = Int(tail.u16(end + 10))
-        let directorySize = Int(tail.u32(end + 12))
-        let directoryOffset = Int(tail.u32(end + 16))
+        let rawEntryCount = tail.u16(end + 10)
+        let rawDirectorySize = tail.u32(end + 12)
+        let rawDirectoryOffset = tail.u32(end + 16)
+        guard rawEntryCount != 0xFFFF, rawDirectorySize != 0xFFFFFFFF, rawDirectoryOffset != 0xFFFFFFFF else {
+            throw ReadFailure.limit("The Office archive directory exceeds extraction limits or uses ZIP64.")
+        }
+        let entryCount = Int(rawEntryCount)
+        let directorySize = Int(rawDirectorySize)
+        let directoryOffset = Int(rawDirectoryOffset)
         guard entryCount <= Limits.archiveEntries, directorySize <= Limits.textBytes,
               directoryOffset + directorySize <= size - tailSize + end else {
             throw ReadFailure.limit("The Office archive directory exceeds extraction limits or uses ZIP64.")
         }
-        try handle.seek(toOffset: UInt64(directoryOffset))
-        let directory = try handle.read(upToCount: directorySize) ?? Data()
+        let directory = try source.read(offset: directoryOffset, length: directorySize)
         var found: [String: Entry] = [:]
         var offset = 0
         for _ in 0..<entryCount {
@@ -417,67 +670,130 @@ private struct OfficeArchive {
                 throw ReadFailure.invalid("The Office ZIP directory is corrupt.")
             }
             let flags = directory.u16(offset + 8)
+            let method = directory.u16(offset + 10)
+            let crc = directory.u32(offset + 16)
+            let rawCompressed = directory.u32(offset + 20)
+            let rawUncompressed = directory.u32(offset + 24)
             let nameLength = Int(directory.u16(offset + 28))
-            let next = offset + 46 + nameLength + Int(directory.u16(offset + 30)) + Int(directory.u16(offset + 32))
+            let extraLength = Int(directory.u16(offset + 30))
+            let commentLength = Int(directory.u16(offset + 32))
+            let rawLocalOffset = directory.u32(offset + 42)
+            let next = offset + 46 + nameLength + extraLength + commentLength
             guard next <= directory.count,
                   let name = String(data: directory.subdata(in: offset + 46..<offset + 46 + nameLength), encoding: .utf8),
                   !name.hasPrefix("/"), !name.contains("\\"), !name.contains("\0"), !name.split(separator: "/").contains(".."),
                   found[name] == nil else { throw ReadFailure.invalid("The Office archive contains invalid or duplicate entry names.") }
             guard flags & 1 == 0 else { throw ReadFailure.locked("This Office archive requires a password.") }
-            found[name] = Entry(name: name, bytes: Int(directory.u32(offset + 24)))
+            guard rawCompressed != 0xFFFFFFFF, rawUncompressed != 0xFFFFFFFF, rawLocalOffset != 0xFFFFFFFF else {
+                throw ReadFailure.limit("The Office archive uses unsupported ZIP64 entry headers.")
+            }
+            found[name] = Entry(
+                name: name,
+                compressionMethod: method,
+                crc32: crc,
+                compressedSize: Int(rawCompressed),
+                uncompressedSize: Int(rawUncompressed),
+                localHeaderOffset: Int(rawLocalOffset)
+            )
             offset = next
         }
         self.entries = found
     }
 
     mutating func read(_ name: String) throws -> Data {
+        try Task.checkCancellation()
         guard let entry = entries[name] else { throw ReadFailure.invalid("The Office archive is missing \(name).") }
-        guard entry.bytes <= Limits.textBytes, expandedBytes + entry.bytes <= Limits.xmlTotalBytes else {
+        guard entry.uncompressedSize <= Limits.textBytes, expandedBytes + entry.uncompressedSize <= Limits.xmlTotalBytes else {
             throw ReadFailure.limit("Office XML exceeds the 8 MiB per-part or 32 MiB per-document limit.")
         }
-        // unzip interprets entry names as patterns. Reject wildcard syntax before invoking it.
-        guard !name.contains(where: { "*?[]".contains($0) }) else { throw ReadFailure.invalid("The Office archive has an unsupported entry name.") }
-        expandedBytes += entry.bytes
-        let process = Process()
-        let pipe = Pipe()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
-        process.arguments = ["-p", url.path, name]
-        process.standardOutput = pipe
-        process.standardError = FileHandle.nullDevice
-        try process.run()
-        defer {
-            if process.isRunning { kill(process.processIdentifier, SIGKILL) }
-            try? pipe.fileHandleForReading.close()
+        guard entry.localHeaderOffset + 30 <= source.size else {
+            throw ReadFailure.invalid("The Office archive local header is truncated.")
         }
-        let deadline = Date().addingTimeInterval(15)
-        var output = Data()
-        var bytes = [UInt8](repeating: 0, count: 65_536)
-        while true {
-            try Task.checkCancellation()
-            guard Date() < deadline else { throw ReadFailure.limit("Office decompression exceeded its 15-second per-part budget.") }
-            var descriptor = pollfd(fd: pipe.fileHandleForReading.fileDescriptor, events: Int16(POLLIN | POLLHUP), revents: 0)
-            let ready = poll(&descriptor, 1, 100)
-            if ready < 0 && errno != EINTR { throw ReadFailure.invalid("Office decompression could not be read.") }
-            guard ready > 0 else { continue }
-            let count = Darwin.read(descriptor.fd, &bytes, bytes.count)
-            if count == 0 { break }
-            if count < 0 {
-                if errno == EINTR { continue }
-                throw ReadFailure.invalid("Office decompression failed.")
+        let localHeader = try source.read(offset: entry.localHeaderOffset, length: 30)
+        guard localHeader.u32(0) == 0x04034B50 else {
+            throw ReadFailure.invalid("The Office archive local header signature is invalid.")
+        }
+        let localNameLength = Int(localHeader.u16(26))
+        let localExtraLength = Int(localHeader.u16(28))
+        let dataOffset = entry.localHeaderOffset + 30 + localNameLength + localExtraLength
+        guard dataOffset + entry.compressedSize <= source.size else {
+            throw ReadFailure.invalid("The Office archive entry payload is truncated.")
+        }
+        let compressed = try source.read(offset: dataOffset, length: entry.compressedSize)
+        expandedBytes += entry.uncompressedSize
+
+        let output: Data
+        switch entry.compressionMethod {
+        case 0:
+            guard compressed.count == entry.uncompressedSize else {
+                throw ReadFailure.invalid("The Office archive stored entry size is invalid.")
             }
-            guard output.count + count <= entry.bytes, output.count + count <= Limits.textBytes else {
-                throw ReadFailure.limit("Office archive output exceeded its declared size.")
-            }
-            output.append(contentsOf: bytes.prefix(count))
+            output = compressed
+        case 8:
+            output = try inflateRawDeflate(compressed, expectedSize: entry.uncompressedSize)
+        default:
+            throw ReadFailure.invalid("The Office archive uses an unsupported compression method (\(entry.compressionMethod)).")
         }
-        while process.isRunning {
-            try Task.checkCancellation()
-            guard Date() < deadline else { throw ReadFailure.limit("Office decompression did not finish within its budget.") }
-            _ = poll(nil, 0, 20)
+
+        guard output.count == entry.uncompressedSize else {
+            throw ReadFailure.invalid("The Office archive output size did not match its header.")
         }
-        process.waitUntilExit()
-        guard process.terminationStatus == 0, output.count == entry.bytes else { throw ReadFailure.invalid("The Office archive is corrupt or failed its checksum.") }
+        let computedCRC = output.withUnsafeBytes { rawBuffer -> UInt32 in
+            guard let base = rawBuffer.bindMemory(to: Bytef.self).baseAddress else { return 0 }
+            return UInt32(zlib.crc32(0, base, uInt(output.count)))
+        }
+        guard computedCRC == entry.crc32 else {
+            throw ReadFailure.invalid("The Office archive is corrupt or failed its checksum.")
+        }
         return output
+    }
+
+    private func inflateRawDeflate(_ compressed: Data, expectedSize: Int) throws -> Data {
+        if expectedSize == 0 && compressed.isEmpty { return Data() }
+        var stream = z_stream()
+        let initStatus = inflateInit2_(&stream, -MAX_WBITS, ZLIB_VERSION, Int32(MemoryLayout<z_stream>.size))
+        guard initStatus == Z_OK else {
+            throw ReadFailure.invalid("Could not initialize ZIP decompression.")
+        }
+        defer { inflateEnd(&stream) }
+
+        var output = Data()
+        output.reserveCapacity(min(expectedSize, Limits.textBytes))
+        var chunk = [UInt8](repeating: 0, count: 65_536)
+
+        return try compressed.withUnsafeBytes { inputBuffer -> Data in
+            guard let inputBase = inputBuffer.bindMemory(to: Bytef.self).baseAddress else {
+                if expectedSize == 0 { return Data() }
+                throw ReadFailure.invalid("Empty compressed stream for non-empty ZIP entry.")
+            }
+            stream.next_in = UnsafeMutablePointer(mutating: inputBase)
+            stream.avail_in = uInt(compressed.count)
+
+            while true {
+                try Task.checkCancellation()
+                let status: Int32 = chunk.withUnsafeMutableBytes { outBuffer in
+                    stream.next_out = outBuffer.bindMemory(to: Bytef.self).baseAddress
+                    stream.avail_out = uInt(outBuffer.count)
+                    return zlib.inflate(&stream, Z_NO_FLUSH)
+                }
+                let produced = chunk.count - Int(stream.avail_out)
+                if produced > 0 {
+                    guard output.count + produced <= expectedSize, output.count + produced <= Limits.textBytes else {
+                        throw ReadFailure.limit("Office archive output exceeded its declared size.")
+                    }
+                    output.append(contentsOf: chunk.prefix(produced))
+                }
+                if status == Z_STREAM_END {
+                    return output
+                }
+                if status != Z_OK {
+                    throw ReadFailure.invalid("Office decompression failed (zlib status \(status)).")
+                }
+                if stream.avail_in == 0 && produced == 0 {
+                    throw ReadFailure.invalid("Office compressed stream ended unexpectedly.")
+                }
+            }
+        }
     }
 }
 
@@ -535,8 +851,7 @@ private final class XMLWalker: NSObject, XMLParserDelegate {
 }
 
 private extension DocumentExtractor {
-    func extractOffice(_ url: URL, kind: String, size: Int) throws -> ExtractionResult {
-        var archive = try OfficeArchive(url: url, size: size)
+    func extractOffice(archive: inout OfficeArchive, kind: String) throws -> ExtractionResult {
         var builder = PassageBuilder()
         do {
             switch kind {
@@ -697,14 +1012,96 @@ private extension DocumentExtractor {
         for sheet in sheets.prefix(Limits.pages) {
             try Task.checkCancellation()
             let parsed = try sheetCells(archive.read(sheet.path), shared: shared)
-            for cell in parsed.values {
-                builder.append("\(cell.reference): \(cell.text)", location: "\(sheet.name) · \(cell.reference)", sheet: sheet.name, cell: cell.reference)
-                if builder.full { builder.limited = true; break }
-            }
+            appendSpreadsheetRows(parsed.values, sheetName: sheet.name, builder: &builder)
             builder.limited = builder.limited || parsed.limited
             if builder.full { break }
         }
         builder.limited = builder.limited || workbook.stopped || missingSheets || sheets.count > Limits.pages
+    }
+
+    func appendSpreadsheetRows(_ cells: [(reference: String, text: String)], sheetName: String, builder: inout PassageBuilder) {
+        guard !cells.isEmpty else { return }
+        struct SheetRow {
+            let rowNumber: Int
+            var cells: [(column: String, reference: String, text: String)]
+        }
+        var grouped: [SheetRow] = []
+        var rowIndexByNumber: [Int: Int] = [:]
+        for cell in cells {
+            let col = String(cell.reference.prefix(while: { $0.isASCII && $0 >= "A" && $0 <= "Z" }))
+            let rowNum = Int(cell.reference.dropFirst(col.count)) ?? 0
+            if let existing = rowIndexByNumber[rowNum] {
+                grouped[existing].cells.append((col, cell.reference, cell.text))
+            } else {
+                rowIndexByNumber[rowNum] = grouped.count
+                grouped.append(SheetRow(rowNumber: rowNum, cells: [(col, cell.reference, cell.text)]))
+            }
+        }
+        guard !grouped.isEmpty else { return }
+        let hasMultipleRows = grouped.count > 1
+        var columnHeaders: [String: String] = [:]
+        var headerLine: String?
+        let dataRows: ArraySlice<SheetRow>
+        if hasMultipleRows {
+            let headerRow = grouped[0]
+            var labels: [String] = []
+            for cell in headerRow.cells {
+                let clean = cell.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !clean.isEmpty {
+                    columnHeaders[cell.column] = clean
+                    labels.append(clean)
+                }
+            }
+            if !labels.isEmpty {
+                headerLine = String(labels.joined(separator: " | ").prefix(240))
+            }
+            dataRows = grouped.dropFirst()
+        } else {
+            dataRows = grouped[...]
+        }
+
+        var blockLines: [String] = []
+        var blockLength = 0
+        var firstRowNumber = 0
+        var lastRowNumber = 0
+        var firstCell = ""
+        var lastCell = ""
+
+        func flushBlock() {
+            guard !blockLines.isEmpty else { return }
+            let prefix = headerLine.map { $0 + "\n" } ?? ""
+            let content = prefix + blockLines.joined(separator: "\n")
+            let cellRange = firstCell == lastCell ? firstCell : "\(firstCell):\(lastCell)"
+            let rowLabel = firstRowNumber == lastRowNumber ? "Row \(firstRowNumber)" : "Rows \(firstRowNumber)-\(lastRowNumber)"
+            builder.append(content, location: "\(sheetName) · \(rowLabel)", sheet: sheetName, cell: cellRange)
+            blockLines.removeAll(keepingCapacity: true)
+            blockLength = 0
+        }
+
+        for row in dataRows {
+            guard !builder.full else { builder.limited = true; break }
+            let formattedCells = row.cells.map { cell -> String in
+                if let header = columnHeaders[cell.column] {
+                    return "\(header): \(cell.text)"
+                }
+                return "\(cell.reference): \(cell.text)"
+            }.joined(separator: " | ")
+            let rowLine = "Row \(row.rowNumber): \(formattedCells)"
+            let headerOverhead = headerLine.map { $0.count + 1 } ?? 0
+            if !blockLines.isEmpty && headerOverhead + blockLength + rowLine.count + 1 > Limits.rowBlockCharacters {
+                flushBlock()
+                if builder.full { builder.limited = true; break }
+            }
+            if blockLines.isEmpty {
+                firstRowNumber = row.rowNumber
+                firstCell = row.cells.first?.reference ?? ""
+            }
+            lastRowNumber = row.rowNumber
+            lastCell = row.cells.last?.reference ?? lastCell
+            blockLines.append(rowLine)
+            blockLength += rowLine.count + 1
+        }
+        if !builder.full { flushBlock() }
     }
 
     func sheetCells(_ data: Data, shared: [String]) throws -> (values: [(reference: String, text: String)], limited: Bool) {
@@ -765,12 +1162,85 @@ private extension DocumentExtractor {
         var physicalLine = 1
         var rowStartLine = 1
         var visited = 0
+
+        var columnHeaders: [Int: String] = [:]
+        var headerLine: String?
+        var pendingHeaderRow: (line: Int, text: String, cellRange: String)?
+        var hasDataRows = false
+
+        var blockLines: [String] = []
+        var blockLength = 0
+        var blockFirstRow = 0
+        var blockLastRow = 0
+        var blockFirstLine = 0
+        var blockFirstCell = ""
+        var blockLastCell = ""
+
+        func flushBlock() {
+            guard !blockLines.isEmpty else { return }
+            let prefix = headerLine.map { $0 + "\n" } ?? ""
+            let content = prefix + blockLines.joined(separator: "\n")
+            let cellRange = blockFirstCell == blockLastCell ? blockFirstCell : "\(blockFirstCell):\(blockLastCell)"
+            let rowLabel = blockFirstRow == blockLastRow ? "Row \(blockFirstRow)" : "Rows \(blockFirstRow)-\(blockLastRow)"
+            builder.append(content, location: "\(name) · \(rowLabel) · line \(blockFirstLine)", line: blockFirstLine, sheet: name, cell: cellRange)
+            blockLines.removeAll(keepingCapacity: true)
+            blockLength = 0
+        }
+
+        func flushAll() {
+            flushBlock()
+            if !hasDataRows, let pending = pendingHeaderRow, !builder.full {
+                builder.append(pending.text, location: "\(name) · Row 1 · line \(pending.line)", line: pending.line, sheet: name, cell: pending.cellRange)
+                pendingHeaderRow = nil
+            }
+        }
+
         func finishRow() {
             row.append(field)
-            for (column, value) in row.enumerated() where !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                let cell = spreadsheetColumn(column + 1) + String(rowNumber)
-                builder.append("\(cell): \(value)", location: "\(name) · \(cell) · line \(rowStartLine)", line: rowStartLine, sheet: name, cell: cell)
-                if builder.full { builder.limited = true; break }
+            let nonEmpty: [(column: Int, value: String, cell: String)] = row.enumerated().compactMap { column, value in
+                guard !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+                return (column, value, spreadsheetColumn(column + 1) + String(rowNumber))
+            }
+            if !nonEmpty.isEmpty {
+                if rowNumber == 1 {
+                    var labels: [String] = []
+                    for item in nonEmpty {
+                        let clean = item.value.trimmingCharacters(in: .whitespacesAndNewlines)
+                        columnHeaders[item.column] = clean
+                        labels.append(clean)
+                    }
+                    let joined = String(labels.joined(separator: " | ").prefix(240))
+                    headerLine = joined
+                    let firstCell = nonEmpty.first!.cell
+                    let lastCell = nonEmpty.last!.cell
+                    let cellRange = firstCell == lastCell ? firstCell : "\(firstCell):\(lastCell)"
+                    pendingHeaderRow = (line: rowStartLine, text: joined, cellRange: cellRange)
+                } else {
+                    hasDataRows = true
+                    pendingHeaderRow = nil
+                    let formattedCells = nonEmpty.map { item -> String in
+                        if let header = columnHeaders[item.column] {
+                            return "\(header): \(item.value)"
+                        }
+                        return "\(item.cell): \(item.value)"
+                    }.joined(separator: " | ")
+                    let rowLine = "Row \(rowNumber): \(formattedCells)"
+                    let headerOverhead = headerLine.map { $0.count + 1 } ?? 0
+                    if !blockLines.isEmpty && headerOverhead + blockLength + rowLine.count + 1 > Limits.rowBlockCharacters {
+                        flushBlock()
+                    }
+                    if !builder.full {
+                        if blockLines.isEmpty {
+                            blockFirstRow = rowNumber
+                            blockFirstLine = rowStartLine
+                            blockFirstCell = nonEmpty.first!.cell
+                        }
+                        blockLastRow = rowNumber
+                        blockLastCell = nonEmpty.last!.cell
+                        blockLines.append(rowLine)
+                        blockLength += rowLine.count + 1
+                    }
+                }
             }
             row.removeAll(keepingCapacity: true); field = ""; fieldCharacters = 0; closedQuote = false; rowNumber += 1
         }
@@ -803,10 +1273,12 @@ private extension DocumentExtractor {
             index = next
         }
         guard !quoted else {
+            flushAll()
             if !builder.passages.isEmpty { return ExtractionResult(passages: builder.passages, status: .partial, detail: "A quoted field was not terminated; later rows were not indexed.") }
             throw ReadFailure.invalid("The delimited document has an unterminated quoted field.")
         }
         if !builder.full && (!field.isEmpty || !row.isEmpty || closedQuote) { finishRow() }
+        flushAll()
         return builder.result()
     }
 

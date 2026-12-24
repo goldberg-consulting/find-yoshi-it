@@ -38,10 +38,23 @@ struct DirectoryEntry: Sendable {
     var isDirectory: Bool
     var isRegular: Bool
     var isSymlink: Bool
+    var stamp: FileStamp?
+}
+
+enum IndexedFilePayload: Sendable {
+    case inMemory(Data)
+    case streamed
+}
+
+struct ReadForIndexingResult: Sendable {
+    var payload: IndexedFilePayload
+    var hash: String
+    var stamp: FileStamp
 }
 
 enum LocalFiles {
-    static let maximumFileBytes: Int64 = 128 * 1024 * 1024
+    static let maximumFileBytes: Int64 = 64 * 1024 * 1024
+    static let inlineMemoryLimit: Int64 = 8 * 1024 * 1024
     static func networkRemounts(identity: String) -> [URL] {
         var mounts: UnsafeMutablePointer<statfs>?
         let count = getmntinfo_r_np(&mounts,MNT_NOWAIT)
@@ -62,10 +75,21 @@ enum LocalFiles {
     }
     static func list(_ directory: URL) throws -> [DirectoryEntry] {
         guard directory.resolvingSymlinksInPath().path == directory.standardizedFileURL.path else { throw DatabaseError(message:"A folder was redirected through a symbolic link. It was not scanned.") }
-        let keys: Set<URLResourceKey> = [.isDirectoryKey,.isRegularFileKey,.isSymbolicLinkKey]
+        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey, .attributeModificationDateKey]
         return try FileManager.default.contentsOfDirectory(at:directory,includingPropertiesForKeys:Array(keys)).map {
             let values = try $0.resourceValues(forKeys:keys)
-            return DirectoryEntry(url:$0,isDirectory:values.isDirectory == true,isRegular:values.isRegularFile == true,isSymlink:values.isSymbolicLink == true)
+            let isRegular = values.isRegularFile == true
+            let isSymlink = values.isSymbolicLink == true
+            let stamp: FileStamp?
+            if isRegular && !isSymlink,
+               let size = values.fileSize,
+               let modified = values.contentModificationDate,
+               let changed = values.attributeModificationDate {
+                stamp = FileStamp(size: Int64(size), modified: modified, changed: changed)
+            } else {
+                stamp = nil
+            }
+            return DirectoryEntry(url:$0,isDirectory:values.isDirectory == true,isRegular:isRegular,isSymlink:isSymlink,stamp:stamp)
         }
     }
 
@@ -88,11 +112,43 @@ enum LocalFiles {
         return false
     }
 
-    /// Snapshot only selected, bounded files. Hash and extractor observe the same bytes.
+    /// Reads and hashes files <= 8 MiB entirely in memory without touching /tmp.
+    /// Larger files (up to 64 MiB) are stream-hashed first so cache hits never touch /tmp.
+    static func readForIndexing(_ url: URL, root: URL) throws -> ReadForIndexingResult {
+        guard url.resolvingSymlinksInPath().path == url.standardizedFileURL.path else { throw POSIXError(.EACCES) }
+        let before = try FileStamp.read(url)
+        guard before.size <= maximumFileBytes else { throw DatabaseError(message:"Content exceeds the current 64 MiB per-file limit. Filename and metadata remain searchable.") }
+        let reader = try openWithinRoot(url, root: root)
+        defer { try? reader.close() }
+        var hash = SHA256()
+        var count: Int64 = 0
+        let keepInMemory = before.size <= inlineMemoryLimit
+        var buffer = Data()
+        if keepInMemory && before.size > 0 {
+            buffer.reserveCapacity(Int(before.size))
+        }
+        while let data = try reader.read(upToCount: 1024 * 1024), !data.isEmpty {
+            try Task.checkCancellation()
+            count += Int64(data.count)
+            guard count <= maximumFileBytes else { throw DatabaseError(message:"File grew beyond the content size limit during indexing.") }
+            hash.update(data: data)
+            if keepInMemory && count <= inlineMemoryLimit {
+                buffer.append(data)
+            } else if !buffer.isEmpty {
+                buffer.removeAll(keepingCapacity: false)
+            }
+        }
+        guard before == (try FileStamp.read(url)), count == before.size else { throw DatabaseError(message:"File changed while it was being read. It will be retried.") }
+        let digest = hash.finalize().map { String(format:"%02x",$0) }.joined()
+        let payload: IndexedFilePayload = (keepInMemory && count <= inlineMemoryLimit) ? .inMemory(buffer) : .streamed
+        return ReadForIndexingResult(payload: payload, hash: digest, stamp: before)
+    }
+
+    /// Snapshot only selected, bounded files (> 8 MiB cache misses). Hash and extractor observe the same bytes.
     static func snapshot(_ url: URL, root: URL) throws -> (url: URL, hash: String, stamp: FileStamp) {
         guard url.resolvingSymlinksInPath().path == url.standardizedFileURL.path else { throw POSIXError(.EACCES) }
         let before = try FileStamp.read(url)
-        guard before.size <= maximumFileBytes else { throw DatabaseError(message:"Content exceeds the current 128 MiB per-file limit. Filename and metadata remain searchable.") }
+        guard before.size <= maximumFileBytes else { throw DatabaseError(message:"Content exceeds the current 64 MiB per-file limit. Filename and metadata remain searchable.") }
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("FindAnything-"+UUID().uuidString,isDirectory:true)
         try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:false,attributes:[.posixPermissions:0o700])
         let snapshot = folder.appendingPathComponent(url.lastPathComponent)

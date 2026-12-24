@@ -307,7 +307,9 @@ final class QuickSearchModel: ObservableObject {
     }
 
     private func restoreSelection() {
-        guard selectionWasMoved, items.contains(where: { $0.id == selectedID }) else { return }
+        if selectionWasMoved, let selectedID, items.contains(where: { $0.id == selectedID }) {
+            return
+        }
         selectedID = items.first?.id
     }
 }

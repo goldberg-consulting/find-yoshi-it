@@ -8,6 +8,7 @@ public actor SearchEngine {
     var activeScans = Set<String>()
     var pendingScanScopes: [String: [String]] = [:]
     var priorityScanScopes: [String: [String]] = [:]
+    var scanExclusions: [String: [String]] = [:]
     let databaseURL: URL
     let onAccessRevoked: (@Sendable (Int64) -> Void)?
     var revokedFiles: [Int64: Date] = [:]
@@ -81,6 +82,9 @@ public actor SearchEngine {
     public func updateSource(_ source: SourceRecord) throws {
         let previous = try self.source(source.id)
         try database.execute("UPDATE sources SET name=?,exclusions=?,offline_content=?,ocr=? WHERE id=?",[.text(source.name),.text(encodeExclusions(source.exclusions)),.integer(source.allowsOfflineContent ? 1:0),.integer(source.ocrEnabled ? 1:0),.text(source.id)])
+        if scanExclusions[source.id] != nil {
+            scanExclusions[source.id] = source.exclusions
+        }
         if previous.exclusions != source.exclusions {
             for row in try database.rows("SELECT relative_path FROM folders WHERE source_id=?", [.text(source.id)]) {
                 let path = row.string("relative_path")

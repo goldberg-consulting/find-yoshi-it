@@ -84,9 +84,95 @@ final class SearchPresentationTests: XCTestCase {
         let engine = try await indexed()
         let results = try await engine.search(SearchRequest(query: "annual budget", mode: .names))
         XCTAssertEqual(Set(results.map(\.filename)), ["annual-a.md", "annual-b.md", "unrelated.md"])
-        XCTAssertEqual(results.last?.filename, "unrelated.md")
         XCTAssertEqual(results.first?.filename, "annual-b.md")
+        XCTAssertEqual(results[1].filename, "unrelated.md")
+        XCTAssertEqual(results.last?.filename, "annual-a.md")
         XCTAssertTrue(results.first?.passages.first?.text.contains("budget") == true)
+    }
+
+    func testMultiWordPartialFilenameDoesNotOutrankFullBodyANDMatch() async throws {
+        try write("forecast.md", text: "Weather outlook for the weekend.")
+        try write("q3-summary.md", text: "The quarterly budget forecast indicates steady growth.")
+        try write("quarterly-budget-forecast.md", text: "Overview")
+        let engine = try await indexed()
+        let results = try await engine.search(SearchRequest(query: "quarterly budget forecast", mode: .hybrid))
+        XCTAssertEqual(results.map(\.filename), ["quarterly-budget-forecast.md", "q3-summary.md", "forecast.md"])
+        XCTAssertTrue(results[0].nameMatched)
+        XCTAssertFalse(results[2].nameMatched)
+    }
+
+    func testRelativePathFolderNamesHelpMatchMultiWordQueries() async throws {
+        try write("finance/quarterly/summary.md", text: "Plain figures without keywords.")
+        try write("misc/notes.md", text: "Unrelated text.")
+        let engine = try await indexed()
+        let results = try await engine.search(SearchRequest(query: "finance summary", mode: .names))
+        XCTAssertEqual(results.first?.filename, "summary.md")
+    }
+
+    func testAllCategoryDoesNotStarveExactAndStrongOtherMatches() async throws {
+        for index in 0..<80 {
+            try write("doc-\(index).md", text: "General notes mentioning telemetry in passing.")
+        }
+        try write("telemetry.swift", text: "struct Telemetry {}")
+        try write("telemetry-collector.py", text: "def collect(): pass")
+        let engine = try await indexed()
+        let results = try await engine.search(SearchRequest(query: "telemetry", mode: .names, limit: 20, category: .all))
+        XCTAssertEqual(results.count, 20)
+        XCTAssertEqual(Array(results.prefix(2).map(\.filename)), ["telemetry.swift", "telemetry-collector.py"])
+        // Exact filename match takes tier 1 ahead of all document content hits.
+        let exact = try await engine.search(SearchRequest(query: "telemetry.swift", mode: .names, limit: 20, category: .all))
+        XCTAssertEqual(exact.first?.filename, "telemetry.swift")
+    }
+
+    func testANDContentMatchesClearlyBeatSingleTermORMatches() async throws {
+        for index in 0..<25 {
+            let repeated = Array(repeating: "kubernetes", count: 15).joined(separator: " ")
+            try write("k8s-only-\(index).md", text: "Cluster guide \(index): \(repeated)")
+        }
+        try write("migration-plan.md", text: "Our kubernetes migration completed without downtime.")
+        let engine = try await indexed()
+        let results = try await engine.search(SearchRequest(query: "kubernetes migration", mode: .hybrid))
+        XCTAssertEqual(results.first?.filename, "migration-plan.md")
+    }
+
+    func testPorterStemmingMatchesInflectionsAndMigratesLegacyDatabases() async throws {
+        try write("billing.md", text: "We sent three invoices after running the automated migrations.")
+        let engine = try await indexed()
+        for query in ["invoice", "migrate", "run"] {
+            let hits = try await engine.search(SearchRequest(query: query, mode: .hybrid))
+            XCTAssertEqual(hits.map(\.filename), ["billing.md"], "Expected Porter stemming to match '\(query)'")
+        }
+
+        // Verify legacy non-porter FTS tables upgrade cleanly without losing indexed documents.
+        let legacyPath = root.appendingPathComponent("legacy-porter.sqlite")
+        do {
+            let db = try Database(url: legacyPath)
+            try db.executeScript("""
+                DROP TRIGGER IF EXISTS passages_insert;
+                DROP TRIGGER IF EXISTS passages_delete;
+                DROP TABLE IF EXISTS passage_fts;
+                CREATE VIRTUAL TABLE passage_fts USING fts5(text,content='passages',content_rowid='id',tokenize='unicode61 remove_diacritics 2');
+                DROP TRIGGER IF EXISTS files_insert;
+                DROP TRIGGER IF EXISTS files_delete;
+                DROP TRIGGER IF EXISTS files_update;
+                DROP TABLE IF EXISTS file_fts;
+                CREATE VIRTUAL TABLE file_fts USING fts5(name,relative_path,content='files',content_rowid='id',tokenize='unicode61 remove_diacritics 2');
+                DELETE FROM settings WHERE key='fts-porter-v1';
+                """)
+            try db.execute("INSERT INTO sources(id,name,path,kind,availability,exclusions,identity) VALUES('s1','Docs',?,'local','online','[]','id1')", [.text(folder.path)])
+            try db.execute("INSERT INTO contents(id,fingerprint,extractor,status) VALUES(1,'fp1','1.0:md:text','indexed')")
+            try db.execute("INSERT INTO files(id,source_id,relative_path,name,ext,size,mtime,ctime,generation,status,content_id,fingerprint) VALUES(1,'s1','billing.md','billing.md','md',10,1,1,'g1','indexed',1,'fp1')")
+            try db.execute("INSERT INTO passages(id,content_id,ordinal,text,location) VALUES(1,1,0,'Quarterly invoices approved','Line 1')")
+            try db.execute("INSERT INTO passage_fts(passage_fts) VALUES('rebuild')")
+            try db.execute("INSERT INTO file_fts(file_fts) VALUES('rebuild')")
+        }
+        let migratedEngine = try SearchEngine(databaseURL: legacyPath)
+        let migratedHits = try await migratedEngine.search(SearchRequest(query: "invoice", mode: .hybrid))
+        XCTAssertEqual(migratedHits.map(\.filename), ["billing.md"])
+        let verifyDB = try Database(url: legacyPath, readOnly: true)
+        let schemas = try verifyDB.rows("SELECT sql FROM sqlite_master WHERE type='table' AND name IN ('passage_fts','file_fts')")
+        XCTAssertEqual(schemas.count, 2)
+        XCTAssertTrue(schemas.allSatisfy { $0.string("sql").contains("porter") })
     }
 
     func testNameModeStillAllowsExplicitDependencyPaths() async throws {

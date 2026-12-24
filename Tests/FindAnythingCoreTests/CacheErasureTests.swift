@@ -54,14 +54,16 @@ final class CacheErasureTests: XCTestCase {
         // Existing indexes can contain segments created without FTS secure deletion.
         try? database.execute("INSERT INTO passage_fts(passage_fts,rank) VALUES('secure-delete',0)")
         let marker = "legacyconfidentialerasuremarker"
+        let stemmedMarker = "legacyconfidentialerasuremark"
         try database.execute("INSERT INTO contents(id,fingerprint,extractor,status) VALUES(1,'removed','test','indexed'),(2,'retained','test','indexed')")
         try database.execute("INSERT INTO passages(content_id,ordinal,text,location) VALUES(1,0,?,'line 1'),(2,0,'retainedsearchmarker','line 1')", [.text(marker)])
         try database.execute("DELETE FROM contents WHERE id=1")
         try database.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        XCTAssertNotNil(try storedBytes(databaseURL).range(of: Data(marker.utf8)))
+        XCTAssertNotNil(try storedBytes(databaseURL).range(of: Data(stemmedMarker.utf8)))
 
         try database.purgeDeletedText()
 
+        XCTAssertNil(try storedBytes(databaseURL).range(of: Data(stemmedMarker.utf8)))
         XCTAssertNil(try storedBytes(databaseURL).range(of: Data(marker.utf8)))
         XCTAssertEqual(try database.rows("SELECT rowid FROM passage_fts WHERE passage_fts MATCH 'retainedsearchmarker'").count, 1)
         XCTAssertTrue(try database.rows("SELECT rowid FROM passage_fts WHERE passage_fts MATCH ?", [.text(marker)]).isEmpty)
