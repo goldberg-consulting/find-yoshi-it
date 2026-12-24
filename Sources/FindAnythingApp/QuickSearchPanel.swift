@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import Quartz
 import QuartzCore
 import SwiftUI
 
@@ -87,6 +88,7 @@ final class QuickSearchController: NSObject, NSWindowDelegate {
     private var pendingFocusRequest: UUID?
     private var focusTask: Task<Void, Never>?
     private var layoutSubscription: AnyCancellable?
+    private var selectionSubscription: AnyCancellable?
     private var anchorTopY: CGFloat?
     private var anchorMinY: CGFloat = 24
 
@@ -104,10 +106,20 @@ final class QuickSearchController: NSObject, NSWindowDelegate {
             self, selector: #selector(applicationDidBecomeActive),
             name: NSApplication.didBecomeActiveNotification, object: NSApp
         )
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(applicationDidResignActive),
+            name: NSApplication.didResignActiveNotification, object: NSApp
+        )
         layoutSubscription = state.objectWillChange
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 self?.updatePanelHeight(animated: true)
+            }
+        selectionSubscription = state.$selectedID
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                guard let self, self.panel?.isVisible == true, QuickLookController.shared.isVisible else { return }
+                QuickLookController.shared.update(url: self.state.selectedQuickLookURL)
             }
     }
 
@@ -146,6 +158,9 @@ final class QuickSearchController: NSObject, NSWindowDelegate {
         pendingFocusRequest = nil
         focusTask?.cancel()
         focusTask = nil
+        if QuickLookController.shared.isVisible {
+            QuickLookController.shared.close()
+        }
         state.endSession()
         panel?.orderOut(nil)
     }
@@ -155,6 +170,14 @@ final class QuickSearchController: NSObject, NSWindowDelegate {
     }
 
     func windowDidResignKey(_ notification: Notification) {
+        if QuickLookController.shared.isVisible && NSApp.isActive {
+            return
+        }
+        hide()
+    }
+
+    @objc private func applicationDidResignActive(_ notification: Notification) {
+        guard panel?.isVisible == true else { return }
         hide()
     }
 
@@ -241,6 +264,15 @@ final class QuickSearchController: NSObject, NSWindowDelegate {
         window.scopeSelected = { [weak self] in self?.state.scopeSelection() ?? false }
         window.revealSelected = { [weak self] in self?.state.revealSelection() }
         window.openSelected = { [weak self] in self?.state.openSelection() }
+        window.toggleQuickLook = { [weak self] in
+            if QuickLookController.shared.isVisible {
+                QuickLookController.shared.close()
+            } else {
+                self?.state.quickLookSelection()
+            }
+        }
+        window.isQuickLookVisible = { QuickLookController.shared.isVisible }
+        window.closeQuickLook = { QuickLookController.shared.close() }
         window.selectCategory = { [weak self] category in self?.state.setCategory(category) }
         window.title = "Trove Search"
         window.setAccessibilityLabel("Trove Search")
@@ -289,6 +321,45 @@ final class QuickSearchWindow: NSPanel {
     var scopeSelected: (() -> Bool)?
     var revealSelected: (() -> Void)?
     var openSelected: (() -> Void)?
+    var toggleQuickLook: (() -> Void)?
+    var isQuickLookVisible: (() -> Bool)?
+    var closeQuickLook: (() -> Void)?
+
+    func handleQuickLookKey(_ event: NSEvent) -> Bool {
+        guard event.type == .keyDown,
+              (firstResponder as? NSTextView)?.hasMarkedText() != true else { return false }
+        let flags = event.modifierFlags.intersection([.command, .shift, .option, .control])
+
+        // ⌘Y toggles Quick Look even while typing (Finder convention).
+        if flags == .command, event.charactersIgnoringModifiers?.lowercased() == "y", let toggleQuickLook {
+            if !event.isARepeat { toggleQuickLook() }
+            return true
+        }
+
+        // Shift+Space toggles Quick Look without conflicting with spaces inside queries.
+        if flags == .shift, event.keyCode == 49, let toggleQuickLook {
+            if !event.isARepeat { toggleQuickLook() }
+            return true
+        }
+
+        // Bare Space toggles Quick Look when not editing text or when Quick Look is already open.
+        if flags.isEmpty, event.keyCode == 49, let toggleQuickLook {
+            let quickLookOpen = isQuickLookVisible?() ?? false
+            let isEditingText = firstResponder is NSTextView
+            if quickLookOpen || !isEditingText {
+                if !event.isARepeat { toggleQuickLook() }
+                return true
+            }
+        }
+
+        // Escape closes Quick Look first without dismissing the Quick Search panel.
+        if flags.isEmpty, event.keyCode == 53, isQuickLookVisible?() == true, let closeQuickLook {
+            if !event.isARepeat { closeQuickLook() }
+            return true
+        }
+
+        return false
+    }
 
     func handleOpenKey(_ event: NSEvent) -> Bool {
         guard event.type == .keyDown,
@@ -313,12 +384,18 @@ final class QuickSearchWindow: NSPanel {
     }
 
     override func sendEvent(_ event: NSEvent) {
-        if handleFolderKey(event) || handleOpenKey(event) { return }
+        if handleQuickLookKey(event) || handleFolderKey(event) || handleOpenKey(event) { return }
         super.sendEvent(event)
     }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         let modifiers = event.modifierFlags.intersection([.command, .shift, .option, .control])
+        if modifiers == .command,
+           event.charactersIgnoringModifiers?.lowercased() == "y",
+           let toggleQuickLook {
+            toggleQuickLook()
+            return true
+        }
         if modifiers == .command,
            let category = QuickSearchCategory.allCases.first(where: { $0.shortcut == event.charactersIgnoringModifiers }),
            let selectCategory {
@@ -326,6 +403,18 @@ final class QuickSearchWindow: NSPanel {
             return true
         }
         return super.performKeyEquivalent(with: event)
+    }
+
+    override func acceptsPreviewPanelControl(_ panel: QLPreviewPanel!) -> Bool { true }
+
+    override func beginPreviewPanelControl(_ panel: QLPreviewPanel!) {
+        panel.dataSource = QuickLookController.shared
+        panel.delegate = QuickLookController.shared
+    }
+
+    override func endPreviewPanelControl(_ panel: QLPreviewPanel!) {
+        panel.dataSource = nil
+        panel.delegate = nil
     }
 
     override var canBecomeKey: Bool { true }

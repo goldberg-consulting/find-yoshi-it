@@ -137,10 +137,11 @@ struct QuickSearchView: View {
     }
 
     private var footerBar: some View {
-        HStack(spacing: 14) {
+        HStack(spacing: 12) {
             Text("↑ ↓ Select").accessibilityLabel("Use up and down arrow keys to select a result")
             Text("↩ Open").accessibilityLabel("Press Return to open the selected result")
-            Text("⇥ Search folder")
+            Text("⇧␣ / ⌘Y Preview").accessibilityLabel("Press Shift Space or Command Y to Quick Look the selected file")
+            Text("⇥ Folder")
             Text("⌘↩ Reveal")
             Text("esc Close").accessibilityLabel("Press Escape to close search")
             Spacer()
@@ -197,7 +198,8 @@ struct QuickSearchView: View {
                                     query: model.query,
                                     selected: QuickSearchItem.application(app).id == model.selectedID,
                                     onOpen: { model.open(.application(app)) },
-                                    onReveal: { model.reveal(.application(app)) }
+                                    onReveal: { model.reveal(.application(app)) },
+                                    onQuickLook: nil
                                 )
                             case .group(let group):
                                 groupedRows(group)
@@ -222,7 +224,8 @@ struct QuickSearchView: View {
                 query: model.query,
                 selected: QuickSearchItem.document(group.first).id == model.selectedID,
                 onOpen: { model.open(.document(group.first)) },
-                onReveal: { model.reveal(.document(group.first)) }
+                onReveal: { model.reveal(.document(group.first)) },
+                onQuickLook: group.first.availability == .offline ? nil : { model.quickLook(.document(group.first)) }
             )
             if group.results.count > 1 {
                 Button { model.toggleGroup(group.id) } label: {
@@ -245,7 +248,8 @@ struct QuickSearchView: View {
                             query: model.query,
                             selected: QuickSearchItem.document(document).id == model.selectedID,
                             onOpen: { model.open(.document(document)) },
-                            onReveal: { model.reveal(.document(document)) }
+                            onReveal: { model.reveal(.document(document)) },
+                            onQuickLook: document.availability == .offline ? nil : { model.quickLook(.document(document)) }
                         )
                         .padding(.leading, 14)
                     }
@@ -300,6 +304,7 @@ private struct QuickSearchResultRow: View {
     let selected: Bool
     let onOpen: () -> Void
     let onReveal: () -> Void
+    let onQuickLook: (() -> Void)?
 
     @State private var isHovered = false
 
@@ -387,6 +392,9 @@ private struct QuickSearchResultRow: View {
         .onHover { isHovered = $0 }
         .contextMenu {
             Button("Open", action: onOpen)
+            if let onQuickLook {
+                Button("Quick Look", action: onQuickLook)
+            }
             Button("Reveal in Finder", action: onReveal)
         }
         .accessibilityAction(named: Text("Reveal in Finder"), onReveal)

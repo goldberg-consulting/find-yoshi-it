@@ -362,7 +362,7 @@ struct SearchPane: View {
         case .application(let app):
             model.launchApplication(app)
         case .document(let result):
-            model.open(result)
+            model.open(result, passage: model.selectedPassage)
         }
         return true
     }
@@ -720,7 +720,7 @@ struct ResultCard: View {
         .accessibilityLabel("\(result.filename), \(result.passages.first?.location ?? statusLabel), \(result.sourceName)")
         .accessibilityAddTraits(selected ? .isSelected : [])
         .contextMenu {
-            Button("Open Original") { model.open(result) }.disabled(result.availability == .offline)
+            Button("Open Original") { model.open(result, passage: result.id == model.selectedID ? model.selectedPassage : result.passages.first) }.disabled(result.availability == .offline)
             Button("Quick Look") {
                 QuickLookController.shared.toggle(url: URL(fileURLWithPath: result.path))
             }

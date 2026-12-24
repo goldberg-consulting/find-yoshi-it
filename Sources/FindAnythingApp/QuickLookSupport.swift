@@ -80,7 +80,7 @@ final class QuickLookController: NSObject, QLPreviewPanelDataSource, QLPreviewPa
         QLPreviewPanel.sharedPreviewPanelExists() && QLPreviewPanel.shared().isVisible
     }
 
-    func toggle(url: URL?) {
+    func toggle(url: URL?, keepKeyWindow: Bool = false) {
         if isVisible {
             close()
             return
@@ -91,7 +91,11 @@ final class QuickLookController: NSObject, QLPreviewPanelDataSource, QLPreviewPa
         panel.dataSource = self
         panel.delegate = self
         panel.reloadData()
-        panel.makeKeyAndOrderFront(nil)
+        if keepKeyWindow {
+            panel.orderFront(nil)
+        } else {
+            panel.makeKeyAndOrderFront(nil)
+        }
     }
 
     func update(url: URL?) {

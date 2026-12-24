@@ -35,17 +35,55 @@ struct HealthView: View {
                         .font(.system(size: 11)).monospacedDigit().foregroundStyle(.secondary)
                 }.padding(18).background(Palette.paper, in: RoundedRectangle(cornerRadius: 12))
 
-                if let progress = model.progress {
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack {
-                            ProgressView().controlSize(.small)
-                            Text(progress.phase).font(.system(size: 13, weight: .medium))
+                if let snapshot = model.progressSnapshot {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack(spacing: 8) {
+                            if snapshot.fraction == nil {
+                                ProgressView().controlSize(.small)
+                            }
+                            Text(snapshot.phase).font(.system(size: 13, weight: .semibold))
+                            if let pct = snapshot.percentageText {
+                                Text(pct)
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .monospacedDigit()
+                                    .foregroundStyle(Palette.accent)
+                            }
+                            if let eta = snapshot.etaText {
+                                Text("· \(eta)")
+                                    .font(.system(size: 12, weight: .medium))
+                                    .monospacedDigit()
+                                    .foregroundStyle(.secondary)
+                            }
                             Spacer()
                             Button("Stop") { model.stopIndexing() }.buttonStyle(QuietButtonStyle())
                         }
-                        Text("\(progress.processed.formatted()) processed · \(progress.discovered.formatted()) discovered")
-                            .font(.system(size: 11.5)).monospacedDigit().foregroundStyle(.secondary)
-                        Text(progress.currentPath).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                        if let fraction = snapshot.fraction {
+                            ProgressView(value: fraction, total: 1.0)
+                                .progressViewStyle(.linear)
+                                .tint(Palette.accent)
+                        }
+                        HStack(spacing: 8) {
+                            Text(snapshot.countsText)
+                                .font(.system(size: 11.5))
+                                .monospacedDigit()
+                                .foregroundStyle(.secondary)
+                            if let fileName = snapshot.currentFileName {
+                                Text("·")
+                                    .foregroundStyle(.tertiary)
+                                Text(fileName)
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                        }
+                        if !snapshot.currentPath.isEmpty {
+                            Text(snapshot.currentPath)
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
                     }.padding(18).background(Palette.accent.opacity(0.06), in: RoundedRectangle(cornerRadius: 12))
                 }
 

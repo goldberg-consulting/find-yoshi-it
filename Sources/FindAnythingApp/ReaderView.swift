@@ -160,8 +160,13 @@ struct ReaderView: View {
                 }
 
                 if previewMode == "original", result.fileExtension == "pdf", result.availability != .offline {
-                    PDFPagePreview(path: result.path, page: model.selectedPassage?.page)
-                        .padding(.top, 12)
+                    PDFPagePreview(
+                        path: result.path,
+                        page: model.selectedPassage?.page,
+                        highlightQuery: activeHighlightQuery,
+                        passageText: model.selectedPassage?.text
+                    )
+                    .padding(.top, 12)
                 } else {
                     passageReader(result)
                 }
@@ -223,11 +228,12 @@ struct ReaderView: View {
                 .textSelection(.enabled)
 
             HStack(spacing: 8) {
-                Button { model.open(result) } label: {
-                    Label(result.isFolder ? "Open in Finder" : "Open original", systemImage: "arrow.up.right.square")
+                Button { model.open(result, passage: model.selectedPassage) } label: {
+                    Label(openButtonTitle(for: result), systemImage: "arrow.up.right.square")
                         .font(.system(size: 11.5, weight: .medium))
                 }
                 .buttonStyle(.borderedProminent)
+                .help(openButtonHelp(for: result))
 
                 if !result.isFolder {
                     Button {
@@ -257,10 +263,41 @@ struct ReaderView: View {
         .padding(.horizontal, 20)
     }
 
+    private func openButtonTitle(for result: SearchResult) -> String {
+        if result.isFolder { return "Open in Finder" }
+        if let line = model.selectedPassage?.line,
+           CoordinateOpener.isLineJumpable(fileExtension: result.fileExtension, isFolder: false) {
+            return "Open at line \(line)"
+        }
+        if result.fileExtension.lowercased() == "pdf", let page = model.selectedPassage?.page, page > 0 {
+            return "Open at page \(page)"
+        }
+        return "Open original"
+    }
+
+    private func openButtonHelp(for result: SearchResult) -> String {
+        if result.isFolder { return "Open folder in Finder" }
+        if let line = model.selectedPassage?.line,
+           CoordinateOpener.isLineJumpable(fileExtension: result.fileExtension, isFolder: false) {
+            return "Open original at line \(line)"
+        }
+        if result.fileExtension.lowercased() == "pdf", let page = model.selectedPassage?.page, page > 0 {
+            return "Open original PDF at page \(page)"
+        }
+        return "Open original file"
+    }
+
     private func passageReader(_ result: SearchResult) -> some View {
         ScrollViewReader { proxy in
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
+                    if ImagePreviewSupport.isImageExtension(result.fileExtension),
+                       result.availability != .offline {
+                        InlineImagePreview(path: result.path) {
+                            QuickLookController.shared.toggle(url: URL(fileURLWithPath: result.path))
+                        }
+                    }
+
                     if let detail = result.detail {
                         Label(detail, systemImage: "info.circle")
                             .font(.system(size: 11.5))
@@ -269,6 +306,7 @@ struct ReaderView: View {
                     }
 
                     let displayedPassages = model.documentMatches ?? model.passages
+                    let isImage = ImagePreviewSupport.isImageExtension(result.fileExtension)
                     if displayedPassages.isEmpty {
                         VStack(alignment: .leading, spacing: 10) {
                             Text("Source details")
@@ -285,7 +323,7 @@ struct ReaderView: View {
                         }
                     } else {
                         HStack {
-                            SectionEyebrow(text: "Source passages")
+                            SectionEyebrow(text: isImage ? "Extracted text (OCR)" : "Source passages")
                             Spacer()
                             Text(displayedPassages.count.formatted())
                                 .font(.system(size: 11, weight: .medium))
@@ -507,9 +545,18 @@ private struct RelatedDocumentRow: View {
 struct PDFPagePreview: NSViewRepresentable {
     let path: String
     let page: Int?
+    var highlightQuery: String = ""
+    var passageText: String? = nil
 
-    final class Coordinator { var path: String?; var page: Int? }
+    final class Coordinator {
+        var path: String?
+        var page: Int?
+        var highlightQuery: String?
+        var passageText: String?
+    }
+
     func makeCoordinator() -> Coordinator { Coordinator() }
+
     func makeNSView(context: Context) -> PDFView {
         let view = PDFView()
         view.autoScales = true
@@ -519,15 +566,58 @@ struct PDFPagePreview: NSViewRepresentable {
         view.setAccessibilityLabel("Original PDF document preview")
         return view
     }
+
     func updateNSView(_ view: PDFView, context: Context) {
+        var needsNavigation = false
+        var needsHighlightUpdate = false
+
         if context.coordinator.path != path {
             view.document = PDFDocument(url: URL(fileURLWithPath: path))
             context.coordinator.path = path
             context.coordinator.page = nil
+            needsNavigation = true
+            needsHighlightUpdate = true
         }
-        if context.coordinator.page != page, let page, let target = view.document?.page(at: max(0, page - 1)) {
-            view.go(to: target)
+
+        if context.coordinator.page != page {
             context.coordinator.page = page
+            needsNavigation = true
+            needsHighlightUpdate = true
+        }
+
+        if context.coordinator.highlightQuery != highlightQuery || context.coordinator.passageText != passageText {
+            context.coordinator.highlightQuery = highlightQuery
+            context.coordinator.passageText = passageText
+            needsHighlightUpdate = true
+        }
+
+        guard let document = view.document else {
+            view.highlightedSelections = nil
+            return
+        }
+
+        let targetIndex = max(0, (page ?? 1) - 1)
+        let targetPage = document.page(at: targetIndex) ?? document.page(at: 0)
+
+        if needsNavigation, let targetPage {
+            view.go(to: targetPage)
+        }
+
+        if needsHighlightUpdate {
+            if let targetPage {
+                let highlights = PDFHighlightMatcher.selections(
+                    on: targetPage,
+                    in: document,
+                    query: highlightQuery,
+                    passageText: passageText
+                )
+                view.highlightedSelections = highlights.isEmpty ? nil : highlights
+                if needsNavigation, let firstHighlight = highlights.first {
+                    view.go(to: firstHighlight)
+                }
+            } else {
+                view.highlightedSelections = nil
+            }
         }
     }
 }

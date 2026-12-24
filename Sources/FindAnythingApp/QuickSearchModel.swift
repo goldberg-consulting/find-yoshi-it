@@ -65,8 +65,10 @@ final class QuickSearchModel: ObservableObject {
     private let library: AppModel
     typealias Opener = (QuickSearchItem, @escaping (Error?) -> Void) -> Void
     typealias Revealer = (URL) throws -> Void
+    typealias QuickLooker = (URL) -> Void
     private let revealer: Revealer
     private let opener: Opener
+    private let quickLooker: QuickLooker
     private var applicationTask: Task<Void, Never>?
     private var documentTask: Task<Void, Never>?
     private var refreshTask: Task<Void, Never>?
@@ -76,10 +78,13 @@ final class QuickSearchModel: ObservableObject {
 
     private var catalogSubscription: AnyCancellable?
 
-    init(library: AppModel, opener: Opener? = nil, revealer: Revealer? = nil) {
+    init(library: AppModel, opener: Opener? = nil, revealer: Revealer? = nil, quickLooker: QuickLooker? = nil) {
         self.library = library
         self.opener = opener ?? Self.openSystemItem
         self.revealer = revealer ?? Self.revealSystemURL
+        self.quickLooker = quickLooker ?? { url in
+            QuickLookController.shared.toggle(url: url, keepKeyWindow: true)
+        }
         catalogSubscription = library.$applicationCatalogRevision.dropFirst().sink { [weak self] _ in
             guard let self, self.isVisible, !self.isEmptyQuery else { return }
             self.searchApplications(revision: self.revision)
@@ -205,8 +210,37 @@ final class QuickSearchModel: ObservableObject {
         setQuery(query)
     }
 
+    var selectedQuickLookURL: URL? {
+        guard case .document(let document) = items.first(where: { $0.id == selectedID }),
+              document.availability != .offline,
+              FileManager.default.fileExists(atPath: document.path) else { return nil }
+        return URL(fileURLWithPath: document.path)
+    }
+
     func revealSelection() {
         if let selected = items.first(where: { $0.id == selectedID }) { reveal(selected) }
+    }
+
+    func quickLookSelection() {
+        guard let selected = items.first(where: { $0.id == selectedID }) ?? items.first else { return }
+        quickLook(selected)
+    }
+
+    func quickLook(_ item: QuickSearchItem) {
+        guard !launching else { return }
+        guard case .document(let result) = item else { return }
+        errorMessage = nil
+        selectedID = item.id
+        guard result.availability != .offline else {
+            errorMessage = "\(result.sourceName) is offline. Reconnect it to preview the original file."
+            return
+        }
+        let url = URL(fileURLWithPath: result.path)
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            errorMessage = "The item is no longer available. Reconnect its source or refresh the search."
+            return
+        }
+        quickLooker(url)
     }
 
     func openSelection() {
@@ -282,7 +316,14 @@ final class QuickSearchModel: ObservableObject {
         case .application(let app):
             NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: app.path), configuration: configuration, completionHandler: handler)
         case .document(let document):
-            NSWorkspace.shared.open(URL(fileURLWithPath: document.path), configuration: configuration, completionHandler: handler)
+            let coordinate = FileCoordinate(passage: document.passages.first)
+            CoordinateOpener.open(
+                path: document.path,
+                fileExtension: document.fileExtension,
+                isFolder: document.isFolder,
+                coordinate: coordinate,
+                completion: completion
+            )
         }
     }
 

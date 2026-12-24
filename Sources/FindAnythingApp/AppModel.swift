@@ -28,6 +28,8 @@ final class AppModel: ObservableObject {
     @Published var isSearching = false
     @Published var searchStatus: String?
     @Published var progress: IndexProgress?
+    @Published var progressSnapshot: IndexingProgressSnapshot?
+    private var progressTracker = IndexingProgressTracker()
     @Published var queuedSources: [String] = []
     @Published var errorMessage: String?
     @Published var settingsSource: SourceRecord?
@@ -320,6 +322,28 @@ final class AppModel: ObservableObject {
         return failures.isEmpty ? nil : failures.joined(separator: "\n")
     }
 
+    func handleDroppedFolders(_ urls: [URL]) async {
+        guard ready, !urls.isEmpty else { return }
+        let folders = FolderDropHandler.filterFolderURLs(urls)
+        guard !folders.isEmpty else {
+            errorMessage = "Drop one or more folders to add them as indexed sources."
+            return
+        }
+        if let error = await addSources(folders) {
+            errorMessage = error
+        }
+    }
+
+    private func setProgress(_ update: IndexProgress?) {
+        progress = update
+        if let update {
+            progressSnapshot = progressTracker.update(with: update)
+        } else {
+            progressTracker.reset()
+            progressSnapshot = nil
+        }
+    }
+
     private func finishAdding(_ added: [SourceRecord]) async {
         guard let last = added.last else { return }
         await refresh()
@@ -356,7 +380,7 @@ final class AppModel: ObservableObject {
             defer {
                 self.activeChangeSourceID = nil
                 self.changeScanTask = nil
-                if self.discoveryTask == nil && self.enrichmentTask == nil { self.progress = nil }
+                if self.discoveryTask == nil && self.enrichmentTask == nil { self.setProgress(nil) }
                 if let next = self.pendingChanges.first { self.enqueueChangedSource(next) }
             }
             while !self.pendingChanges.isEmpty && !Task.isCancelled {
@@ -419,7 +443,6 @@ final class AppModel: ObservableObject {
                     do { try await Task.sleep(for: .milliseconds(50)) } catch { break }
                     continue
                 }
-
                 struct DiscoverySpec: Sendable {
                     let id: String
                     let verify: Bool
@@ -436,7 +459,7 @@ final class AppModel: ObservableObject {
                     specs.append(DiscoverySpec(id: id, verify: verify, full: full, batch: journalBatch))
                 }
                 if self.activeChangeSourceID == nil, let first = batchIDs.first {
-                    self.progress = IndexProgress(sourceID: first, phase: "Discovering files")
+                    self.setProgress(IndexProgress(sourceID: first, phase: "Discovering files"))
                 }
 
                 await withTaskGroup(of: (DiscoverySpec, Result<Bool, Error>).self) { group in
@@ -494,7 +517,7 @@ final class AppModel: ObservableObject {
             }
             self.startEnrichmentIfNeeded()
             if self.discoveryTask == nil && self.enrichmentTask == nil && self.activeChangeSourceID == nil {
-                self.progress = nil
+                self.setProgress(nil)
             }
         }
     }
@@ -516,6 +539,7 @@ final class AppModel: ObservableObject {
                     continue
                 }
                 self.activeEnrichSourceID = next
+                if self.activeChangeSourceID == nil { self.setProgress(IndexProgress(sourceID: next, phase: "Preparing")) }
                 do {
                     let performed = try await engine.enrich(sourceID: next) { [weak self] update in
                         await self?.receive(update)
@@ -537,7 +561,7 @@ final class AppModel: ObservableObject {
             self.activeEnrichSourceID = nil
             self.enrichmentTask = nil
             if self.discoveryTask == nil && self.activeChangeSourceID == nil {
-                self.progress = nil
+                self.setProgress(nil)
             }
             await self.refresh()
             self.scheduleSearch(immediate: true)
@@ -549,7 +573,7 @@ final class AppModel: ObservableObject {
 
     private func receive(_ update: IndexProgress) async {
         if let activeChangeSourceID, activeChangeSourceID != update.sourceID { return }
-        progress = update
+        setProgress(update)
         if Date().timeIntervalSince(lastProgressRefresh) >= 30 {
             lastProgressRefresh = Date()
             await refresh()
@@ -923,14 +947,19 @@ final class AppModel: ObservableObject {
         return readerTask!
     }
 
-    func open(_ result: SearchResult) {
+    func open(_ result: SearchResult, passage: Passage? = nil) {
         guard result.availability != .offline, FileManager.default.fileExists(atPath: result.path) else { return }
         let openedQuery = query
-        NSWorkspace.shared.open(URL(fileURLWithPath: result.path), configuration: NSWorkspace.OpenConfiguration()) { [weak self] _, error in
-            Task { @MainActor [weak self] in
-                if let error { self?.errorMessage = error.localizedDescription }
-                else { self?.recordSuccessfulOpen(query: openedQuery, path: result.path) }
-            }
+        let effectivePassage = passage ?? (result.id == selectedID ? selectedPassage : nil) ?? result.passages.first
+        let coordinate = FileCoordinate(passage: effectivePassage)
+        CoordinateOpener.open(
+            path: result.path,
+            fileExtension: result.fileExtension,
+            isFolder: result.isFolder,
+            coordinate: coordinate
+        ) { [weak self] error in
+            if let error { self?.errorMessage = error.localizedDescription }
+            else { self?.recordSuccessfulOpen(query: openedQuery, path: result.path) }
         }
     }
 

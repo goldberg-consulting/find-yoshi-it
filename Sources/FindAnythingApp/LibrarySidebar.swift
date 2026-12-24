@@ -1,10 +1,12 @@
 import FindAnythingCore
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct LibrarySidebar: View {
     @EnvironmentObject private var model: AppModel
     @State private var quickSearchHovered = false
     @State private var addSourceHovered = false
+    @State private var isDropTargeted = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -155,13 +157,21 @@ struct LibrarySidebar: View {
             Divider().overlay(Palette.line)
 
             VStack(alignment: .leading, spacing: 6) {
-                if let progress = model.progress {
-                    HStack(spacing: 8) {
-                        ProgressView().controlSize(.mini)
-                        Text(progress.phase)
+                if let snapshot = model.progressSnapshot {
+                    HStack(spacing: 6) {
+                        if snapshot.fraction == nil {
+                            ProgressView().controlSize(.mini)
+                        }
+                        Text(snapshot.phase)
                             .font(.system(size: 11.5, weight: .medium))
                             .lineLimit(1)
-                        Spacer()
+                        Spacer(minLength: 4)
+                        if let pct = snapshot.percentageText {
+                            Text(pct)
+                                .font(.system(size: 11, weight: .semibold))
+                                .monospacedDigit()
+                                .foregroundStyle(Palette.accent)
+                        }
                         Button { model.stopIndexing() } label: {
                             Image(systemName: "stop.circle")
                                 .font(.system(size: 13))
@@ -170,10 +180,41 @@ struct LibrarySidebar: View {
                         .accessibilityLabel("Stop indexing")
                         .help("Stop indexing. Progress is retained.")
                     }
-                    Text("\(progress.processed.formatted()) processed · \(progress.discovered.formatted()) discovered")
-                        .font(.system(size: 11))
-                        .monospacedDigit()
-                        .foregroundStyle(.secondary)
+
+                    if let fraction = snapshot.fraction {
+                        ProgressView(value: fraction, total: 1.0)
+                            .progressViewStyle(.linear)
+                            .tint(Palette.accent)
+                            .controlSize(.small)
+                    }
+
+                    HStack(spacing: 6) {
+                        Text(snapshot.countsText)
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        if let eta = snapshot.etaText {
+                            Text(eta)
+                                .foregroundStyle(Palette.accent)
+                                .lineLimit(1)
+                        }
+                    }
+                    .font(.system(size: 11))
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+
+                    if let fileName = snapshot.currentFileName {
+                        HStack(spacing: 4) {
+                            Image(systemName: "doc")
+                                .font(.system(size: 9.5))
+                                .foregroundStyle(.tertiary)
+                            Text(fileName)
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                        .help(snapshot.currentPath)
+                    }
                 } else {
                     Label("Entirely on your Mac", systemImage: "lock.shield")
                         .font(.system(size: 11.5, weight: .medium))
@@ -189,6 +230,48 @@ struct LibrarySidebar: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(.ultraThinMaterial)
         .background(VisualEffectBackground(material: .sidebar, blendingMode: .behindWindow))
+        .overlay {
+            if isDropTargeted && model.ready {
+                FolderDropOverlay(compact: true)
+            }
+        }
+        .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
+            guard model.ready else { return false }
+            FolderDropHandler.extractURLs(from: providers) { urls in
+                Task { @MainActor in
+                    await model.handleDroppedFolders(urls)
+                }
+            }
+            return true
+        }
+    }
+}
+
+struct FolderDropOverlay: View {
+    var compact: Bool = false
+
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: compact ? 8 : 12)
+                .fill(Palette.accent.opacity(0.10))
+                .overlay(
+                    RoundedRectangle(cornerRadius: compact ? 8 : 12)
+                        .strokeBorder(Palette.accent, style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
+                )
+            VStack(spacing: 8) {
+                Image(systemName: "folder.badge.plus")
+                    .font(.system(size: compact ? 22 : 30, weight: .medium))
+                    .foregroundStyle(Palette.accent)
+                Text("Drop folders to add")
+                    .font(.system(size: compact ? 12.5 : 14, weight: .semibold))
+                    .foregroundStyle(Palette.accent)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
+        }
+        .padding(8)
+        .allowsHitTesting(false)
     }
 }
 
