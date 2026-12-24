@@ -33,7 +33,7 @@ struct FindAnythingApp: App {
         Window("Trove", id: "library") {
             LibrarySceneView(runtime: runtime, delegate: delegate)
                 .environmentObject(model)
-                .frame(minWidth: 1020, minHeight: 660)
+                .frame(minWidth: 960, minHeight: 620)
                 .task { await model.start() }
         }
         .defaultSize(width: 1380, height: 860)
@@ -102,28 +102,35 @@ extension Color {
 struct LibraryView: View {
     @EnvironmentObject private var model: AppModel
     @FocusState private var searchFocused: Bool
+    @SceneStorage("FindAnything.showInspector") private var showInspector = true
 
     var body: some View {
-        HStack(spacing: 0) {
-            LibrarySidebar().frame(width: 230)
-            Divider()
+        NavigationSplitView {
+            LibrarySidebar()
+                .navigationSplitViewColumnWidth(min: 204, ideal: 236, max: 320)
+        } detail: {
             ZStack {
-                HStack(spacing: 0) {
-                    SearchPane(searchFocused: $searchFocused).frame(minWidth: 420, maxWidth: .infinity)
-                    Divider()
-                    ReaderView().frame(minWidth: 330, maxWidth: .infinity)
+                HSplitView {
+                    SearchPane(searchFocused: $searchFocused, showInspector: $showInspector)
+                        .frame(minWidth: 400, idealWidth: 540, maxWidth: .infinity, maxHeight: .infinity)
+                    if showInspector {
+                        ReaderView(showInspector: $showInspector)
+                            .frame(minWidth: 330, idealWidth: 440, maxWidth: .infinity, maxHeight: .infinity)
+                    }
                 }
                 .opacity(model.showHealth ? 0 : 1)
                 .allowsHitTesting(!model.showHealth)
                 .accessibilityHidden(model.showHealth)
 
-                HealthView().frame(minWidth: 750, maxWidth: .infinity, maxHeight: .infinity)
+                HealthView()
+                    .frame(minWidth: 680, maxWidth: .infinity, maxHeight: .infinity)
                     .opacity(model.showHealth ? 1 : 0)
                     .allowsHitTesting(model.showHealth)
                     .accessibilityHidden(!model.showHealth)
             }
+            .background(Palette.canvas)
         }
-        .background(Palette.canvas)
+        .navigationSplitViewStyle(.balanced)
         .tint(Palette.accent)
         .onChange(of: model.query) { _, _ in model.scheduleSearch() }
         .onChange(of: model.mode) { _, _ in model.scheduleSearch(immediate: true) }
@@ -148,22 +155,50 @@ struct LibraryView: View {
             }
         } message: { Text("Its local index and cached passages will be deleted. Original files stay in their current location.") }
         .background {
-            Button("Focus Search") { model.showHealth = false; searchFocused = true }
-                .keyboardShortcut("f").hidden().accessibilityHidden(true)
+            Group {
+                Button("Focus Search") { model.showHealth = false; searchFocused = true }
+                    .keyboardShortcut("f")
+                Button("Toggle Reader Inspector") {
+                    withAnimation(.easeInOut(duration: 0.16)) { showInspector.toggle() }
+                }
+                .keyboardShortcut("i", modifiers: [.command, .option])
+            }
+            .hidden()
+            .accessibilityHidden(true)
         }
     }
 }
 
 struct SectionEyebrow: View {
     let text: String
-    var body: some View { Text(text.uppercased()).font(.system(size: 10, weight: .semibold, design: .rounded)).tracking(1.5).foregroundStyle(.secondary) }
+    var body: some View {
+        Text(text.uppercased())
+            .font(.system(size: 11, weight: .semibold))
+            .tracking(0.8)
+            .foregroundStyle(.secondary)
+    }
 }
 
 struct QuietButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
-        configuration.label.padding(.horizontal, 10).padding(.vertical, 7)
-            .background(Color.primary.opacity(configuration.isPressed ? 0.10 : 0.045), in: RoundedRectangle(cornerRadius: 7))
-            .contentShape(RoundedRectangle(cornerRadius: 7))
+        QuietButtonBody(configuration: configuration)
+    }
+
+    private struct QuietButtonBody: View {
+        let configuration: Configuration
+        @State private var isHovered = false
+
+        var body: some View {
+            configuration.label
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(
+                    Color.primary.opacity(configuration.isPressed ? 0.12 : (isHovered ? 0.08 : 0.045)),
+                    in: RoundedRectangle(cornerRadius: 7)
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 7))
+                .onHover { isHovered = $0 }
+        }
     }
 }
 
