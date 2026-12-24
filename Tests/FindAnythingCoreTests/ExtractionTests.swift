@@ -3,6 +3,7 @@ import CoreText
 import ImageIO
 import PDFKit
 import XCTest
+import zlib
 @testable import FindAnythingCore
 
 final class ExtractionTests: XCTestCase {
@@ -26,7 +27,7 @@ final class ExtractionTests: XCTestCase {
         try withDirectory { directory in
             let url = try write(String(repeating: "x", count: 2_500), name: "long.txt", in: directory)
             let result = try DocumentExtractor().extract(url: url, performOCR: false)
-            XCTAssertEqual(result.passages.map(\.text.count), [1_000, 1_000, 500])
+            XCTAssertEqual(result.passages.map(\.text.count), [900, 900, 900])
             XCTAssertEqual(result.passages.map(\.line), [1, 1, 1])
             XCTAssertEqual(result.status, .indexed)
         }
@@ -38,12 +39,14 @@ final class ExtractionTests: XCTestCase {
             let url = try write(csv, name: "items.csv", in: directory)
             let result = try DocumentExtractor().extract(url: url, performOCR: false)
             XCTAssertEqual(result.status, .indexed)
-            let multiline = try XCTUnwrap(result.passages.first { $0.cell == "B2" })
-            XCTAssertEqual(multiline.sheet, "CSV")
-            XCTAssertEqual(multiline.line, 2)
-            XCTAssertTrue(multiline.text.contains("second, \"quoted\" line"))
-            XCTAssertEqual(result.passages.first { $0.cell == "A3" }?.line, 4)
-            XCTAssertEqual(result.passages.count, 6)
+            XCTAssertEqual(result.passages.count, 1)
+            let block = try XCTUnwrap(result.passages.first)
+            XCTAssertEqual(block.sheet, "CSV")
+            XCTAssertEqual(block.line, 2)
+            XCTAssertEqual(block.cell, "A2:B3")
+            XCTAssertTrue(block.text.contains("name | notes"))
+            XCTAssertTrue(block.text.contains("second, \"quoted\" line"))
+            XCTAssertTrue(block.text.contains("Beta"))
             let duplicate = try write(csv, name: "other-name.csv", in: directory)
             let duplicateResult = try DocumentExtractor().extract(url: duplicate, performOCR: false)
             XCTAssertEqual(duplicateResult.passages, result.passages, "Content-deduplicated coordinates must not retain another file's name.")
@@ -55,7 +58,8 @@ final class ExtractionTests: XCTestCase {
             let url = try write("name,notes\nAlpha,\"unterminated", name: "broken.csv", in: directory)
             let result = try DocumentExtractor().extract(url: url, performOCR: false)
             XCTAssertEqual(result.status, .partial)
-            XCTAssertEqual(result.passages.count, 2)
+            XCTAssertEqual(result.passages.count, 1)
+            XCTAssertTrue(result.passages[0].text.contains("name | notes"))
             XCTAssertTrue(result.detail?.contains("not terminated") == true)
         }
     }
@@ -108,11 +112,12 @@ final class ExtractionTests: XCTestCase {
             ], name: "budget.xlsx", in: directory)
             let result = try DocumentExtractor().extract(url: url, performOCR: false)
             XCTAssertEqual(result.status, .indexed)
-            XCTAssertEqual(result.passages.map(\.cell), ["A2", "B2", "C2"])
+            XCTAssertEqual(result.passages.map(\.cell), ["A2:C2"])
             XCTAssertTrue(result.passages.allSatisfy { $0.sheet == "Budget & Plan" })
             XCTAssertTrue(result.passages[0].text.contains("Database migration"))
-            XCTAssertTrue(result.passages[2].text.contains("SUM(D2:E2)"))
-            XCTAssertTrue(result.passages[2].text.contains("1200"))
+            XCTAssertTrue(result.passages[0].text.contains("Approved"))
+            XCTAssertTrue(result.passages[0].text.contains("SUM(D2:E2)"))
+            XCTAssertTrue(result.passages[0].text.contains("1200"))
         }
     }
 
@@ -296,6 +301,124 @@ final class ExtractionTests: XCTestCase {
         catch is CancellationError {}
     }
 
+    func test_passageBuilder_splitsOnBoundariesWithOverlapWithoutCuttingWords() {
+        let paragraphs = (0..<8).map { idx in
+            "Paragraph \(idx) discusses reliable distributed storage, query planning, and incremental indexing across local disks. " +
+            "Each sentence preserves complete terminology like architecture\(idx) and verification\(idx) for accurate search retrieval."
+        }.joined(separator: "\n\n")
+        var builder = PassageBuilder()
+        builder.append(paragraphs, location: "Page 1", page: 1)
+        XCTAssertGreaterThanOrEqual(builder.passages.count, 3)
+        for passage in builder.passages {
+            XCTAssertLessThanOrEqual(passage.text.count, 900)
+        }
+        // Verify consecutive passages share overlapping whole words and never chop a word mid-token.
+        let sourceWords = Set(paragraphs.split { !$0.isLetter && !$0.isNumber }.map(String.init))
+        for (idx, passage) in builder.passages.enumerated() {
+            let tokens = passage.text.split { !$0.isLetter && !$0.isNumber }.map(String.init)
+            if let first = tokens.first { XCTAssertTrue(sourceWords.contains(first), "Unexpected partial leading word '\(first)' in chunk \(idx)") }
+            if let last = tokens.last { XCTAssertTrue(sourceWords.contains(last), "Unexpected partial trailing word '\(last)' in chunk \(idx)") }
+            if idx + 1 < builder.passages.count {
+                let nextText = builder.passages[idx + 1].text
+                let tailSuffix = String(passage.text.suffix(60))
+                let tailTokens = tailSuffix.split(separator: " ").map(String.init).filter { $0.count >= 4 }
+                XCTAssertTrue(tailTokens.contains { nextText.contains($0) }, "Expected ~100-char overlap between chunks \(idx) and \(idx + 1)")
+            }
+        }
+    }
+
+    func test_rowChunkedCSV_repeatsColumnHeadersAcrossBlocks() throws {
+        try withDirectory { directory in
+            var lines = ["Department,Owner,Notes"]
+            for row in 1...60 {
+                lines.append("Dept\(row),Owner\(row),Quarterly budget review item number \(row) with unique marker csvrow\(row)token")
+            }
+            let url = try write(lines.joined(separator: "\n"), name: "ledger.csv", in: directory)
+            let result = try DocumentExtractor().extract(url: url, performOCR: false)
+            XCTAssertEqual(result.status, .indexed)
+            XCTAssertGreaterThan(result.passages.count, 2)
+            XCTAssertLessThan(result.passages.count, 25, "Rows should be grouped into blocks instead of 1 passage per cell")
+            XCTAssertTrue(result.passages.allSatisfy { $0.text.contains("Department | Owner | Notes") })
+            let combined = result.passages.map(\.text).joined(separator: "\n")
+            XCTAssertTrue(combined.contains("csvrow1token"))
+            XCTAssertTrue(combined.contains("csvrow60token"))
+        }
+    }
+
+    func test_rowChunkedXLSX_repeatsColumnHeadersAcrossBlocks() throws {
+        try withDirectory { directory in
+            var rowsXML = "<row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>Account</t></is></c><c r=\"B1\" t=\"inlineStr\"><is><t>Category</t></is></c><c r=\"C1\" t=\"inlineStr\"><is><t>Description</t></is></c></row>"
+            for r in 2...50 {
+                rowsXML += "<row r=\"\(r)\"><c r=\"A\(r)\" t=\"inlineStr\"><is><t>ACCT-\(r)</t></is></c><c r=\"B\(r)\" t=\"inlineStr\"><is><t>Operations</t></is></c><c r=\"C\(r)\" t=\"inlineStr\"><is><t>Monthly expense detail for item xlsxrow\(r)marker</t></is></c></row>"
+            }
+            let url = try archive([
+                ("xl/workbook.xml", "<workbook xmlns:r=\"urn:rels\"><sheets><sheet name=\"Expenses\" r:id=\"r1\"/></sheets></workbook>"),
+                ("xl/_rels/workbook.xml.rels", "<Relationships><Relationship Id=\"r1\" Target=\"worksheets/sheet1.xml\"/></Relationships>"),
+                ("xl/worksheets/sheet1.xml", "<worksheet><sheetData>\(rowsXML)</sheetData></worksheet>")
+            ], name: "expenses.xlsx", in: directory)
+            let result = try DocumentExtractor().extract(url: url, performOCR: false)
+            XCTAssertEqual(result.status, .indexed)
+            XCTAssertGreaterThan(result.passages.count, 2)
+            XCTAssertLessThan(result.passages.count, 25)
+            XCTAssertTrue(result.passages.allSatisfy { $0.text.contains("Account | Category | Description") })
+            let combined = result.passages.map(\.text).joined(separator: "\n")
+            XCTAssertTrue(combined.contains("xlsxrow2marker"))
+            XCTAssertTrue(combined.contains("xlsxrow50marker"))
+        }
+    }
+
+    func test_inProcessZIP_extractsDeflatedArchiveAndRejectsBadChecksum() throws {
+        try withDirectory { directory in
+            let entries = [
+                ("word/document.xml", "<w:document xmlns:w=\"urn:word\"><w:body><w:p><w:r><w:t>Deflated in-process decompression verified cleanly.</w:t></w:r></w:p></w:body></w:document>"),
+                ("word/header1.xml", "<header><p><t>Header text from deflated entry</t></p></header>")
+            ]
+            let url = try deflatedArchive(entries, name: "deflated.docx", in: directory)
+            let fileResult = try DocumentExtractor().extract(url: url, performOCR: false)
+            XCTAssertEqual(fileResult.status, .indexed)
+            XCTAssertEqual(fileResult.passages.map(\.text), [
+                "Deflated in-process decompression verified cleanly.",
+                "Header text from deflated entry"
+            ])
+            // Also verify direct in-memory extraction path produces identical passages.
+            let raw = try Data(contentsOf: url)
+            let memoryResult = try DocumentExtractor().extract(data: raw, fileName: "deflated.docx", performOCR: false)
+            XCTAssertEqual(memoryResult.passages, fileResult.passages)
+
+            // Corrupt a byte inside the compressed payload so CRC32 check fails.
+            var corrupted = raw
+            let corruptIndex = min(corrupted.count - 1, 30 + "word/document.xml".utf8.count + 2)
+            corrupted[corruptIndex] ^= 0xFF
+            let corruptURL = directory.appendingPathComponent("corrupt-crc.docx")
+            try corrupted.write(to: corruptURL)
+            let corruptResult = try DocumentExtractor().extract(url: corruptURL, performOCR: false)
+            XCTAssertEqual(corruptResult.status, .failed)
+        }
+    }
+
+    func test_pdf_textRichPageWithEmbeddedImage_skipsOCR() throws {
+        try withDirectory { directory in
+            let url = directory.appendingPathComponent("text-with-logo.pdf")
+            let consumer = try XCTUnwrap(CGDataConsumer(url: url as CFURL))
+            var box = CGRect(x: 0, y: 0, width: 612, height: 792)
+            let context = try XCTUnwrap(CGContext(consumer: consumer, mediaBox: &box, nil))
+            context.beginPDFPage(nil)
+            context.textPosition = CGPoint(x: 50, y: 740)
+            let body = NSAttributedString(
+                string: "This PDF page has plenty of selectable body text exceeding forty characters so OCR is unnecessary.",
+                attributes: [NSAttributedString.Key(kCTFontAttributeName as String): CTFontCreateWithName("Helvetica" as CFString, 12, nil)]
+            )
+            CTLineDraw(CTLineCreateWithAttributedString(body), context)
+            context.draw(try recognitionImage(), in: CGRect(x: 50, y: 300, width: 200, height: 50))
+            context.endPDFPage()
+            context.closePDF()
+
+            let result = try DocumentExtractor().extract(url: url, performOCR: false)
+            XCTAssertEqual(result.status, .indexed, "Text-rich PDF pages with embedded logos/charts should not trigger OCR")
+            XCTAssertTrue(result.passages.first?.text.contains("plenty of selectable body text") == true)
+        }
+    }
+
     private func withDirectory(_ body: (URL) throws -> Void) throws {
         let directory = temporaryDirectory
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -364,6 +487,57 @@ final class ExtractionTests: XCTestCase {
         let url = directory.appendingPathComponent(name)
         try bytes.write(to: url)
         return url
+    }
+
+    private func deflatedArchive(_ files: [(String, String)], name: String, in directory: URL) throws -> URL {
+        var bytes = Data()
+        var central = Data()
+        for (path, content) in files {
+            let pathData = Data(path.utf8)
+            let payload = Data(content.utf8)
+            let checksum = crc32(payload)
+            let compressed = try deflateRaw(payload)
+            let offset = bytes.count
+            bytes.le32(0x04034B50); bytes.le16(20); bytes.le16(0); bytes.le16(8); bytes.le16(0); bytes.le16(0)
+            bytes.le32(checksum); bytes.le32(UInt32(compressed.count)); bytes.le32(UInt32(payload.count))
+            bytes.le16(UInt16(pathData.count)); bytes.le16(0); bytes.append(pathData); bytes.append(compressed)
+            central.le32(0x02014B50); central.le16(20); central.le16(20); central.le16(0); central.le16(8); central.le16(0); central.le16(0)
+            central.le32(checksum); central.le32(UInt32(compressed.count)); central.le32(UInt32(payload.count))
+            central.le16(UInt16(pathData.count)); central.le16(0); central.le16(0); central.le16(0); central.le16(0)
+            central.le32(0); central.le32(UInt32(offset)); central.append(pathData)
+        }
+        let centralOffset = bytes.count
+        bytes.append(central)
+        bytes.le32(0x06054B50); bytes.le16(0); bytes.le16(0); bytes.le16(UInt16(files.count)); bytes.le16(UInt16(files.count))
+        bytes.le32(UInt32(central.count)); bytes.le32(UInt32(centralOffset)); bytes.le16(0)
+        let url = directory.appendingPathComponent(name)
+        try bytes.write(to: url)
+        return url
+    }
+
+    private func deflateRaw(_ input: Data) throws -> Data {
+        var stream = z_stream()
+        let status = deflateInit2_(&stream, Z_DEFAULT_COMPRESSION, Z_DEFLATED, -MAX_WBITS, 8, Z_DEFAULT_STRATEGY, ZLIB_VERSION, Int32(MemoryLayout<z_stream>.size))
+        XCTAssertEqual(status, Z_OK)
+        defer { deflateEnd(&stream) }
+        var output = Data()
+        var chunk = [UInt8](repeating: 0, count: 16_384)
+        input.withUnsafeBytes { raw in
+            stream.next_in = UnsafeMutablePointer(mutating: raw.bindMemory(to: Bytef.self).baseAddress)
+            stream.avail_in = uInt(input.count)
+            var result: Int32 = Z_OK
+            while result != Z_STREAM_END {
+                result = chunk.withUnsafeMutableBytes { out in
+                    stream.next_out = out.bindMemory(to: Bytef.self).baseAddress
+                    stream.avail_out = uInt(out.count)
+                    return deflate(&stream, Z_FINISH)
+                }
+                let produced = chunk.count - Int(stream.avail_out)
+                if produced > 0 { output.append(contentsOf: chunk.prefix(produced)) }
+                if result != Z_OK && result != Z_STREAM_END { break }
+            }
+        }
+        return output
     }
 
     private func crc32(_ data: Data) -> UInt32 {

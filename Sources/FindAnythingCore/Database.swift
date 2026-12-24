@@ -26,6 +26,8 @@ final class Database {
     var queryTimings: [QueryTiming] = []
     private var handle: OpaquePointer?
     private let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+    private var statementCache: [String: OpaquePointer] = [:]
+    private let maxCachedStatements = 256
 
     init(url: URL, readOnly: Bool = false) throws {
         self.url = url
@@ -34,7 +36,7 @@ final class Database {
             let result = sqlite3_open_v2(url.path, &handle, SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX, nil)
             guard result == SQLITE_OK else { throw error() }
             sqlite3_busy_timeout(handle, 250)
-            try executeScript("PRAGMA query_only=ON; PRAGMA cache_size=-8192;")
+            try executeScript("PRAGMA query_only=ON; PRAGMA cache_size=-8192; PRAGMA temp_store=MEMORY; PRAGMA mmap_size=268435456;")
             return
         }
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -49,7 +51,7 @@ final class Database {
             PRAGMA secure_delete=ON;
             PRAGMA cache_size=-32768;
             PRAGMA mmap_size=0;
-            PRAGMA temp_store=FILE;
+            PRAGMA temp_store=MEMORY;
             CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS sources(
                 id TEXT PRIMARY KEY, name TEXT NOT NULL, path TEXT NOT NULL, kind TEXT NOT NULL,
@@ -65,7 +67,7 @@ final class Database {
             CREATE TABLE IF NOT EXISTS files(
                 id INTEGER PRIMARY KEY, source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
                 relative_path TEXT NOT NULL, name TEXT NOT NULL, ext TEXT NOT NULL, size INTEGER NOT NULL,
-                mtime REAL NOT NULL, generation TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'queued',
+                mtime REAL NOT NULL, ctime REAL NOT NULL DEFAULT 0, generation TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'queued',
                 detail TEXT, content_id INTEGER REFERENCES contents(id), fingerprint TEXT,
                 indexed_at REAL, indexed_mtime REAL, UNIQUE(source_id,relative_path)
             );
@@ -79,14 +81,14 @@ final class Database {
                 page INTEGER, line INTEGER, sheet TEXT, cell TEXT
             );
             CREATE INDEX IF NOT EXISTS passages_content ON passages(content_id,ordinal);
-            CREATE VIRTUAL TABLE IF NOT EXISTS passage_fts USING fts5(text,content='passages',content_rowid='id',tokenize='unicode61 remove_diacritics 2');
+            CREATE VIRTUAL TABLE IF NOT EXISTS passage_fts USING fts5(text,content='passages',content_rowid='id',tokenize='porter unicode61 remove_diacritics 2');
             CREATE TRIGGER IF NOT EXISTS passages_insert AFTER INSERT ON passages BEGIN
                 INSERT INTO passage_fts(rowid,text) VALUES(new.id,new.text);
             END;
             CREATE TRIGGER IF NOT EXISTS passages_delete AFTER DELETE ON passages BEGIN
                 INSERT INTO passage_fts(passage_fts,rowid,text) VALUES('delete',old.id,old.text);
             END;
-            CREATE VIRTUAL TABLE IF NOT EXISTS file_fts USING fts5(name,relative_path,content='files',content_rowid='id',tokenize='unicode61 remove_diacritics 2');
+            CREATE VIRTUAL TABLE IF NOT EXISTS file_fts USING fts5(name,relative_path,content='files',content_rowid='id',tokenize='porter unicode61 remove_diacritics 2');
             CREATE TRIGGER IF NOT EXISTS files_insert AFTER INSERT ON files BEGIN
                 INSERT INTO file_fts(rowid,name,relative_path) VALUES(new.id,new.name,new.relative_path);
             END;
@@ -167,10 +169,87 @@ final class Database {
                 try execute("INSERT INTO settings(key,value) VALUES('filename-grams-v1','1')")
             }
         }
+        try migrateFTSPorterIfNeeded()
         try enableFTSSecureDeletion()
     }
 
-    deinit { sqlite3_close(handle) }
+    deinit {
+        clearStatementCache()
+        sqlite3_close(handle)
+    }
+
+    private func migrateFTSPorterIfNeeded() throws {
+        guard try rows("SELECT key FROM settings WHERE key='fts-porter-v1'").isEmpty else { return }
+        let definitions = try rows("SELECT name, sql FROM sqlite_master WHERE type='table' AND name IN ('passage_fts','file_fts')")
+        let needsRebuild = definitions.contains { !$0.string("sql").contains("porter") }
+        if needsRebuild {
+            clearStatementCache()
+            try transaction {
+                try execute("DROP TRIGGER IF EXISTS passages_insert")
+                try execute("DROP TRIGGER IF EXISTS passages_delete")
+                try execute("DROP TABLE IF EXISTS passage_fts")
+                try execute("CREATE VIRTUAL TABLE passage_fts USING fts5(text,content='passages',content_rowid='id',tokenize='porter unicode61 remove_diacritics 2')")
+                try execute("""
+                    CREATE TRIGGER passages_insert AFTER INSERT ON passages BEGIN
+                        INSERT INTO passage_fts(rowid,text) VALUES(new.id,new.text);
+                    END
+                    """)
+                try execute("""
+                    CREATE TRIGGER passages_delete AFTER DELETE ON passages BEGIN
+                        INSERT INTO passage_fts(passage_fts,rowid,text) VALUES('delete',old.id,old.text);
+                    END
+                    """)
+                try execute("INSERT INTO passage_fts(passage_fts) VALUES('rebuild')")
+
+                try execute("DROP TRIGGER IF EXISTS files_insert")
+                try execute("DROP TRIGGER IF EXISTS files_delete")
+                try execute("DROP TRIGGER IF EXISTS files_update")
+                try execute("DROP TABLE IF EXISTS file_fts")
+                try execute("CREATE VIRTUAL TABLE file_fts USING fts5(name,relative_path,content='files',content_rowid='id',tokenize='porter unicode61 remove_diacritics 2')")
+                try execute("""
+                    CREATE TRIGGER files_insert AFTER INSERT ON files BEGIN
+                        INSERT INTO file_fts(rowid,name,relative_path) VALUES(new.id,new.name,new.relative_path);
+                    END
+                    """)
+                try execute("""
+                    CREATE TRIGGER files_delete AFTER DELETE ON files BEGIN
+                        INSERT INTO file_fts(file_fts,rowid,name,relative_path) VALUES('delete',old.id,old.name,old.relative_path);
+                    END
+                    """)
+                try execute("""
+                    CREATE TRIGGER files_update AFTER UPDATE OF name,relative_path ON files BEGIN
+                        INSERT INTO file_fts(file_fts,rowid,name,relative_path) VALUES('delete',old.id,old.name,old.relative_path);
+                        INSERT INTO file_fts(rowid,name,relative_path) VALUES(new.id,new.name,new.relative_path);
+                    END
+                    """)
+                try execute("INSERT INTO file_fts(file_fts) VALUES('rebuild')")
+                try execute("INSERT OR REPLACE INTO settings(key,value) VALUES('fts-porter-v1','1')")
+            }
+            clearStatementCache()
+        } else {
+            try execute("INSERT OR IGNORE INTO settings(key,value) VALUES('fts-porter-v1','1')")
+        }
+    }
+
+    private func clearStatementCache() {
+        for statement in statementCache.values {
+            sqlite3_finalize(statement)
+        }
+        statementCache.removeAll(keepingCapacity: false)
+    }
+
+    private func returnStatement(_ statement: OpaquePointer, for sql: String) {
+        let resetCode = sqlite3_reset(statement)
+        let clearCode = sqlite3_clear_bindings(statement)
+        if resetCode == SQLITE_OK && clearCode == SQLITE_OK && statementCache[sql] == nil {
+            if statementCache.count >= maxCachedStatements {
+                clearStatementCache()
+            }
+            statementCache[sql] = statement
+        } else {
+            sqlite3_finalize(statement)
+        }
+    }
 
     /// Removes deleted search terms from FTS segments and the write-ahead log.
     /// Call after the deletion transaction commits. Retained documents stay searchable.
@@ -205,12 +284,13 @@ final class Database {
     }
 
     func executeScript(_ sql: String) throws {
+        clearStatementCache()
         guard sqlite3_exec(handle, sql, nil, nil, nil) == SQLITE_OK else { throw error() }
     }
 
     func execute(_ sql: String, _ arguments: [SQLValue] = []) throws {
         let statement = try prepare(sql, arguments)
-        defer { sqlite3_finalize(statement) }
+        defer { returnStatement(statement, for: sql) }
         let code = sqlite3_step(statement)
         guard code == SQLITE_DONE || code == SQLITE_ROW else { throw error() }
     }
@@ -225,7 +305,7 @@ final class Database {
             }
         }
         let statement = try prepare(sql, arguments)
-        defer { sqlite3_finalize(statement) }
+        defer { returnStatement(statement, for: sql) }
         while true {
             let code = sqlite3_step(statement)
             if code == SQLITE_DONE { return result }
@@ -253,7 +333,7 @@ final class Database {
     func exactVectorCandidates(_ sql: String, _ arguments: [SQLValue], query: [Float], limit: Int) throws -> [(Int64, Double)] {
         let start = Date()
         let statement = try prepare(sql, arguments)
-        defer { sqlite3_finalize(statement) }
+        defer { returnStatement(statement, for: sql) }
         var best: [Int64: (Int64, Double)] = [:]
         var count = 0
         let queryNorm = sqrt(query.reduce(0.0) { $0 + Double($1) * Double($1) })
@@ -304,8 +384,14 @@ final class Database {
     }
 
     private func prepare(_ sql: String, _ arguments: [SQLValue]) throws -> OpaquePointer {
-        var statement: OpaquePointer?
-        guard sqlite3_prepare_v2(handle,sql,-1,&statement,nil) == SQLITE_OK, let statement else { throw error() }
+        let statement: OpaquePointer
+        if let cached = statementCache.removeValue(forKey: sql) {
+            statement = cached
+        } else {
+            var compiled: OpaquePointer?
+            guard sqlite3_prepare_v2(handle,sql,-1,&compiled,nil) == SQLITE_OK, let compiled else { throw error() }
+            statement = compiled
+        }
         for (offset,value) in arguments.enumerated() {
             let index = Int32(offset+1)
             let code: Int32

@@ -11,18 +11,39 @@ struct EncodedPassage: Sendable {
     let data: Data
 }
 
-/// Two serial workers own independent NaturalLanguage models. The database actor
-/// stays available while they encode, and the pool cannot grow with library size.
+/// Serial workers own independent NaturalLanguage models. The database actor
+/// stays available while they encode, and the pool size scales with CPU cores.
 struct EmbeddingWorkers: Sendable {
     static let shared = EmbeddingWorkers()
-    private let first = EmbeddingWorker()
-    private let second = EmbeddingWorker()
+    private let workers: [EmbeddingWorker]
+
+    init(workerCount: Int = max(2, ProcessInfo.processInfo.activeProcessorCount / 2)) {
+        self.workers = (0..<max(1, workerCount)).map { _ in EmbeddingWorker() }
+    }
 
     func encode(_ inputs: [EmbeddingInput]) async throws -> [EncodedPassage] {
-        let split = (inputs.count + 1) / 2
-        async let left = first.encode(Array(inputs.prefix(split)))
-        async let right = second.encode(Array(inputs.dropFirst(split)))
-        return try await left + right
+        guard !inputs.isEmpty else { return [] }
+        try Task.checkCancellation()
+        let count = min(workers.count, inputs.count)
+        let chunkSize = (inputs.count + count - 1) / count
+        return try await withThrowingTaskGroup(of: (Int, [EncodedPassage]).self) { group in
+            for index in 0..<count {
+                let start = index * chunkSize
+                let end = min(start + chunkSize, inputs.count)
+                guard start < end else { continue }
+                let slice = Array(inputs[start..<end])
+                let worker = workers[index]
+                group.addTask {
+                    (index, try await worker.encode(slice))
+                }
+            }
+            var chunks: [(Int, [EncodedPassage])] = []
+            chunks.reserveCapacity(count)
+            for try await chunk in group {
+                chunks.append(chunk)
+            }
+            return chunks.sorted { $0.0 < $1.0 }.flatMap(\.1)
+        }
     }
 }
 

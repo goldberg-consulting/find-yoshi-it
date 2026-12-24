@@ -51,25 +51,53 @@ extension SearchEngine {
     func rerank(_ results: [SearchResult], query: String) throws -> [SearchResult] {
         guard let model = retrievalEmbedding, let vector = model.encode(query, query: true) else { return results }
         let deadline = Date().addingTimeInterval(1)
-        var reranked: [(SearchResult, Double)] = []
+        var similarities: [Int64: Double] = [:]
         for item in results.prefix(40) {
             try Task.checkCancellation()
             guard Date() < deadline else { break }
             guard let passage = item.passages.first else { continue }
             let text = item.filename + "\n" + passage.location + "\n" + passage.text
             guard let embedding = model.encode(text) else { continue }
-            let similarity = SemanticEncoder.cosine(vector, embedding)
-            var scored = item
-            scored.score = 1 + similarity
-            reranked.append((scored, similarity))
+            similarities[item.fileID] = SemanticEncoder.cosine(vector, embedding)
         }
-        let rankedIDs = Set(reranked.map { $0.0.id })
-        reranked.sort {
-            if $0.0.nameMatched != $1.0.nameMatched { return $0.0.nameMatched }
-            return $0.1 == $1.1 ? $0.0.score > $1.0.score : $0.1 > $1.1
+        return Self.fuseRerankScores(candidates: results, semanticSimilarities: similarities)
+    }
+
+    /// Combines BGE semantic similarity with normalized lexical rank via Reciprocal Rank Fusion
+    /// so strong lexical matches are preserved rather than overwritten.
+    static func fuseRerankScores(
+        candidates: [SearchResult],
+        semanticSimilarities: [Int64: Double],
+        k: Double = 60
+    ) -> [SearchResult] {
+        guard !semanticSimilarities.isEmpty else { return candidates }
+        let semanticOrder = semanticSimilarities
+            .sorted { $0.value == $1.value ? $0.key < $1.key : $0.value > $1.value }
+        let semanticRank = Dictionary(uniqueKeysWithValues: semanticOrder.enumerated().map { ($0.element.key, $0.offset) })
+        let maxLexicalScore = candidates.map(\.score).max() ?? 1
+        let normalizer = maxLexicalScore > 0 ? maxLexicalScore : 1
+
+        var fused: [(SearchResult, Double, Int)] = []
+        fused.reserveCapacity(candidates.count)
+        for (lexicalRank, item) in candidates.enumerated() {
+            let lexicalRRF = 1.0 / (k + Double(lexicalRank))
+            let normalizedLexical = max(0, item.score) / normalizer
+            let combined: Double
+            if let semRank = semanticRank[item.fileID], let similarity = semanticSimilarities[item.fileID] {
+                let semanticRRF = 1.0 / (k + Double(semRank))
+                combined = lexicalRRF + semanticRRF + 0.002 * normalizedLexical + 0.002 * max(0, similarity)
+            } else {
+                combined = lexicalRRF + 0.002 * normalizedLexical
+            }
+            var updated = item
+            updated.score = combined
+            fused.append((updated, combined, lexicalRank))
         }
-        // Preserve filename-first ordering even when only part of the set was reranked.
-        let ordered = reranked.map(\.0) + results.filter { !rankedIDs.contains($0.id) }
-        return ordered.filter(\.nameMatched) + ordered.filter { !$0.nameMatched }
+        fused.sort { lhs, rhs in
+            if lhs.0.nameMatched != rhs.0.nameMatched { return lhs.0.nameMatched }
+            if abs(lhs.1 - rhs.1) > 1e-12 { return lhs.1 > rhs.1 }
+            return lhs.2 < rhs.2
+        }
+        return fused.map(\.0)
     }
 }
