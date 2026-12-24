@@ -353,16 +353,18 @@ struct SearchPane: View {
     }
 
     private func openSelection() -> Bool {
-        if let appPath = selectedApplicationPath,
-           let app = model.applicationResults.first(where: { $0.path == appPath }) {
+        guard let target = SearchPaneNavigation.resolveOpenTarget(
+            selectedApplicationPath: selectedApplicationPath,
+            applicationResults: model.applicationResults,
+            selectedResult: model.selectedResult
+        ) else { return false }
+        switch target {
+        case .application(let app):
             model.launchApplication(app)
-            return true
-        }
-        if let result = model.selectedResult, !model.isSearching {
+        case .document(let result):
             model.open(result)
-            return true
         }
-        return false
+        return true
     }
 
     private func toggleQuickLook() {

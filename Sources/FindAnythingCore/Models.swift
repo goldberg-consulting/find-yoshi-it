@@ -6,6 +6,15 @@ public enum ContentStatus: String, Codable, Sendable { case queued, indexed, nee
 public enum SearchMode: String, Codable, Sendable, CaseIterable { case names, hybrid, exact, semantic }
 
 public struct SourceRecord: Identifiable, Codable, Sendable, Equatable {
+    public static let defaultExclusions: [String] = [
+        ".git", ".hg", ".svn",
+        "node_modules", ".venv", "venv", "__pycache__", ".pytest_cache", ".mypy_cache",
+        "target", ".build", ".swiftpm", "DerivedData",
+        ".next", ".nuxt", ".turbo", ".parcel-cache",
+        "Pods", ".gradle", ".cargo", ".terraform", ".cache",
+        ".DS_Store"
+    ]
+
     public var id: String
     public var name: String
     public var path: String
@@ -21,7 +30,7 @@ public struct SourceRecord: Identifiable, Codable, Sendable, Equatable {
     public var pendingCount: Int
     public var failedCount: Int
     public var unsupportedCount: Int
-    public init(id: String = UUID().uuidString, name: String, path: String, kind: SourceKind = .local, availability: SourceAvailability = .online, lastScan: Date? = nil, lastError: String? = nil, exclusions: [String] = [".git", ".build", ".DS_Store"], allowsOfflineContent: Bool = true, ocrEnabled: Bool = true, fileCount: Int = 0, indexedCount: Int = 0, pendingCount: Int = 0, failedCount: Int = 0, unsupportedCount: Int = 0) {
+    public init(id: String = UUID().uuidString, name: String, path: String, kind: SourceKind = .local, availability: SourceAvailability = .online, lastScan: Date? = nil, lastError: String? = nil, exclusions: [String] = SourceRecord.defaultExclusions, allowsOfflineContent: Bool = true, ocrEnabled: Bool = true, fileCount: Int = 0, indexedCount: Int = 0, pendingCount: Int = 0, failedCount: Int = 0, unsupportedCount: Int = 0) {
         self.id = id; self.name = name; self.path = path; self.kind = kind; self.availability = availability
         self.lastScan = lastScan; self.lastError = lastError; self.exclusions = exclusions
         self.allowsOfflineContent = allowsOfflineContent; self.ocrEnabled = ocrEnabled

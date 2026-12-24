@@ -72,11 +72,16 @@ final class AppModel: ObservableObject {
     private var searchTask: Task<Void, Never>?
     private var applicationSearchTask: Task<Void, Never>?
     private var readerTask: Task<Void, Never>?
-    private var scanTask: Task<Void, Never>?
+    private var discoveryTask: Task<Void, Never>?
+    private var enrichmentTask: Task<Void, Never>?
     private var changeScanTask: Task<Void, Never>?
     private var pendingChanges: [String] = []
-    private var activeScanSourceID: String?
+    private var enrichmentQueue: [String] = []
+    private var pendingJournalAcks: [String: ChangeJournal.Batch] = [:]
+    private var activeDiscoverySourceIDs = Set<String>()
+    private var activeEnrichSourceID: String?
     private var activeChangeSourceID: String?
+    private var discoveredSourceIDs = Set<String>()
     private var reconciliationTask: Task<Void, Never>?
     private var searchRevision = 0
     private var searchContext: [String]?
@@ -95,7 +100,7 @@ final class AppModel: ObservableObject {
 
     var selectedResult: SearchResult? { results.first { $0.id == selectedID } }
     var scopedSource: SourceRecord? { sources.first { $0.id == sourceID } }
-    var isIndexing: Bool { scanTask != nil || changeScanTask != nil }
+    var isIndexing: Bool { discoveryTask != nil || enrichmentTask != nil || changeScanTask != nil }
     var selectedPassage: Passage? {
         documentMatches?.first { $0.id == selectedPassageID } ?? passages.first { $0.id == selectedPassageID } ?? selectedResult?.passages.first ?? passages.first
     }
@@ -131,9 +136,10 @@ final class AppModel: ObservableObject {
             let revoke: @Sendable (Int64) -> Void = { fileID in
                 Task { try? await writer.invalidateAccess(fileID: fileID) }
             }
-            nameReader = try SearchEngine(databaseURL: databaseURL, readOnly: true, onAccessRevoked: revoke)
-            contentReader = try SearchEngine(databaseURL: databaseURL, readOnly: true, onAccessRevoked: revoke)
-            previewReader = try SearchEngine(databaseURL: databaseURL, readOnly: true, onAccessRevoked: revoke)
+            let sharedHotIndex = writer.hotIndex
+            nameReader = try SearchEngine(databaseURL: databaseURL, readOnly: true, hotIndex: sharedHotIndex, onAccessRevoked: revoke)
+            contentReader = try SearchEngine(databaseURL: databaseURL, readOnly: true, hotIndex: sharedHotIndex, onAccessRevoked: revoke)
+            previewReader = try SearchEngine(databaseURL: databaseURL, readOnly: true, hotIndex: sharedHotIndex, onAccessRevoked: revoke)
             if let position = arguments.firstIndex(of: "--search"), arguments.indices.contains(position + 1) {
                 query = arguments[position + 1]
             }
@@ -212,6 +218,9 @@ final class AppModel: ObservableObject {
             }
             let evidenceChanged = sources.map { "\($0.id)|\($0.availability)|\($0.allowsOfflineContent)|\($0.name)" } != updated.map { "\($0.id)|\($0.availability)|\($0.allowsOfflineContent)|\($0.name)" }
             sources = updated
+            for source in updated where source.lastScan != nil {
+                discoveredSourceIDs.insert(source.id)
+            }
             if recount {
                 statistics = try await engine.statistics()
                 lastStatisticsRefresh = Date()
@@ -347,7 +356,7 @@ final class AppModel: ObservableObject {
             defer {
                 self.activeChangeSourceID = nil
                 self.changeScanTask = nil
-                if self.scanTask == nil { self.progress = nil }
+                if self.discoveryTask == nil && self.enrichmentTask == nil { self.progress = nil }
                 if let next = self.pendingChanges.first { self.enqueueChangedSource(next) }
             }
             while !self.pendingChanges.isEmpty && !Task.isCancelled {
@@ -386,50 +395,154 @@ final class AppModel: ObservableObject {
         }
         if changesOnly { queuedSources.insert(id, at: 0) }
         else { queuedSources.append(id) }
-        guard scanTask == nil else { return }
-        scanTask = Task(priority: .utility) { [weak self] in
+        guard discoveryTask == nil else { return }
+        discoveryTask = Task(priority: .utility) { [weak self] in
             guard let self, let engine = self.engine else { return }
+            let maxConcurrentDiscoveries = 4
             while !self.queuedSources.isEmpty && !Task.isCancelled {
-                let next = self.queuedSources.removeFirst()
-                if self.activeChangeSourceID == next {
-                    self.queuedSources.append(next)
+                // Fan out Phase 1 discovery across up to 4 idle sources concurrently so all added
+                // folders become searchable before Phase 2/3 extraction & embeddings run.
+                var batchIDs: [String] = []
+                var remaining: [String] = []
+                for candidate in self.queuedSources {
+                    if batchIDs.count < maxConcurrentDiscoveries
+                        && self.activeChangeSourceID != candidate
+                        && self.activeEnrichSourceID != candidate
+                        && !self.activeDiscoverySourceIDs.contains(candidate) {
+                        batchIDs.append(candidate)
+                    } else {
+                        remaining.append(candidate)
+                    }
+                }
+                self.queuedSources = remaining
+                if batchIDs.isEmpty {
                     do { try await Task.sleep(for: .milliseconds(50)) } catch { break }
                     continue
                 }
-                self.activeScanSourceID = next
-                if self.activeChangeSourceID == nil { self.progress = IndexProgress(sourceID: next, phase: "Preparing") }
+
+                struct DiscoverySpec: Sendable {
+                    let id: String
+                    let verify: Bool
+                    let full: Bool
+                    let batch: ChangeJournal.Batch?
+                }
+
+                var specs: [DiscoverySpec] = []
+                for id in batchIDs {
+                    self.activeDiscoverySourceIDs.insert(id)
+                    let verify = self.verificationSources.remove(id) != nil
+                    let full = self.fullScanSources.remove(id) != nil
+                    let journalBatch = try? self.changeJournal?.pending(key: id)
+                    specs.append(DiscoverySpec(id: id, verify: verify, full: full, batch: journalBatch))
+                }
+                if self.activeChangeSourceID == nil, let first = batchIDs.first {
+                    self.progress = IndexProgress(sourceID: first, phase: "Discovering files")
+                }
+
+                await withTaskGroup(of: (DiscoverySpec, Result<Bool, Error>).self) { group in
+                    for spec in specs {
+                        group.addTask { [weak self] in
+                            do {
+                                let performed = try await engine.discover(
+                                    sourceID: spec.id,
+                                    verifyAll: spec.verify,
+                                    scopes: spec.full ? (spec.batch == nil ? nil : [""]) : spec.batch?.scopes
+                                ) { update in
+                                    await self?.receive(update)
+                                }
+                                return (spec, .success(performed))
+                            } catch {
+                                return (spec, .failure(error))
+                            }
+                        }
+                    }
+
+                    for await (spec, outcome) in group {
+                        self.activeDiscoverySourceIDs.remove(spec.id)
+                        switch outcome {
+                        case .success(let performed):
+                            if performed {
+                                self.discoveredSourceIDs.insert(spec.id)
+                                if let journalBatch = spec.batch {
+                                    self.pendingJournalAcks[spec.id] = journalBatch
+                                }
+                                if !self.enrichmentQueue.contains(spec.id) {
+                                    self.enrichmentQueue.append(spec.id)
+                                }
+                            } else if (try? await !engine.sourceIsPaused(spec.id)) == true {
+                                // The change lane may have acquired this source between our queue check and the actor call.
+                                self.enqueueScan(spec.id, verifyAll: spec.verify, changesOnly: !spec.full)
+                            }
+                        case .failure(let error):
+                            if !(error is CancellationError) && !Task.isCancelled {
+                                self.errorMessage = error.localizedDescription
+                            }
+                        }
+                    }
+                }
+
+                await self.refresh()
+                self.scheduleSearch(immediate: true)
+            }
+
+            self.activeDiscoverySourceIDs.removeAll()
+            self.discoveryTask = nil
+            if !self.queuedSources.isEmpty && !Task.isCancelled {
+                let pending = self.queuedSources
+                self.queuedSources.removeAll()
+                for id in pending { self.enqueueScan(id, verifyAll: self.verificationSources.contains(id)) }
+            }
+            self.startEnrichmentIfNeeded()
+            if self.discoveryTask == nil && self.enrichmentTask == nil && self.activeChangeSourceID == nil {
+                self.progress = nil
+            }
+        }
+    }
+
+    private func startEnrichmentIfNeeded() {
+        guard enrichmentTask == nil, !enrichmentQueue.isEmpty else { return }
+        enrichmentTask = Task(priority: .utility) { [weak self] in
+            guard let self, let engine = self.engine else { return }
+            while !self.enrichmentQueue.isEmpty && !Task.isCancelled {
+                // Prioritize any newly added sources' Phase 1 discovery before heavy extraction/OCR.
+                if self.discoveryTask != nil {
+                    do { try await Task.sleep(for: .milliseconds(100)) } catch { break }
+                    continue
+                }
+                let next = self.enrichmentQueue.removeFirst()
+                if self.activeChangeSourceID == next || self.activeDiscoverySourceIDs.contains(next) {
+                    self.enrichmentQueue.append(next)
+                    do { try await Task.sleep(for: .milliseconds(50)) } catch { break }
+                    continue
+                }
+                self.activeEnrichSourceID = next
                 do {
-                    let verify = self.verificationSources.remove(next) != nil
-                    let full = self.fullScanSources.remove(next) != nil
-                    let batch = try self.changeJournal?.pending(key: next)
-                    let performed = try await engine.scan(sourceID: next, verifyAll: verify, scopes: full ? (batch == nil ? nil : [""]) : batch?.scopes) { [weak self] update in
+                    let performed = try await engine.enrich(sourceID: next) { [weak self] update in
                         await self?.receive(update)
                     }
-                    if performed, let batch, try await engine.sourceIsOnline(next) {
+                    if performed, let batch = self.pendingJournalAcks.removeValue(forKey: next), try await engine.sourceIsOnline(next) {
                         try self.changeJournal?.acknowledge(key: next, through: batch.through)
                     } else if !performed, try await !engine.sourceIsPaused(next) {
-                        // The change lane may have acquired this source between
-                        // our queue check and the actor call. Preserve full/verify
-                        // requests rather than silently dropping them.
-                        self.enqueueScan(next, verifyAll: verify, changesOnly: !full)
+                        if !self.enrichmentQueue.contains(next) { self.enrichmentQueue.append(next) }
                     }
                 } catch is CancellationError {
                     break
                 } catch {
                     if !Task.isCancelled { self.errorMessage = error.localizedDescription }
                 }
+                self.activeEnrichSourceID = nil
                 await self.refresh()
                 self.scheduleSearch(immediate: true)
             }
-            self.activeScanSourceID = nil
-            if self.activeChangeSourceID == nil { self.progress = nil }
-            self.scanTask = nil
+            self.activeEnrichSourceID = nil
+            self.enrichmentTask = nil
+            if self.discoveryTask == nil && self.activeChangeSourceID == nil {
+                self.progress = nil
+            }
             await self.refresh()
             self.scheduleSearch(immediate: true)
-            if !self.queuedSources.isEmpty {
-                let pending = self.queuedSources
-                self.queuedSources.removeAll()
-                for id in pending { self.enqueueScan(id, verifyAll: self.verificationSources.contains(id)) }
+            if !self.enrichmentQueue.isEmpty && !Task.isCancelled {
+                self.startEnrichmentIfNeeded()
             }
         }
     }
@@ -449,9 +562,12 @@ final class AppModel: ObservableObject {
 
     func stopIndexing() {
         queuedSources.removeAll()
+        enrichmentQueue.removeAll()
+        pendingJournalAcks.removeAll()
         verificationSources.removeAll()
         pendingChanges.removeAll()
-        scanTask?.cancel()
+        discoveryTask?.cancel()
+        enrichmentTask?.cancel()
         changeScanTask?.cancel()
     }
 
@@ -478,8 +594,10 @@ final class AppModel: ObservableObject {
                 try await engine.setSourcePaused(id: source.id, paused: paused)
                 if paused {
                     queuedSources.removeAll { $0 == source.id }
+                    enrichmentQueue.removeAll { $0 == source.id }
                     pendingChanges.removeAll { $0 == source.id }
-                    if activeScanSourceID == source.id { scanTask?.cancel() }
+                    if activeDiscoverySourceIDs.contains(source.id) { discoveryTask?.cancel() }
+                    if activeEnrichSourceID == source.id { enrichmentTask?.cancel() }
                     if activeChangeSourceID == source.id { changeScanTask?.cancel() }
                 }
                 await refresh()
@@ -506,16 +624,22 @@ final class AppModel: ObservableObject {
     }
 
     func remove(_ source: SourceRecord) {
-        let activeScan = activeScanSourceID == source.id ? scanTask : nil
+        let activeDiscovery = activeDiscoverySourceIDs.contains(source.id) ? discoveryTask : nil
+        let activeEnrich = activeEnrichSourceID == source.id ? enrichmentTask : nil
         let activeChange = activeChangeSourceID == source.id ? changeScanTask : nil
-        activeScan?.cancel()
+        activeDiscovery?.cancel()
+        activeEnrich?.cancel()
         activeChange?.cancel()
         pendingChanges.removeAll { $0 == source.id }
         queuedSources.removeAll { $0 == source.id }
+        enrichmentQueue.removeAll { $0 == source.id }
+        pendingJournalAcks.removeValue(forKey: source.id)
+        discoveredSourceIDs.remove(source.id)
         Task {
             guard let engine else { return }
             do {
-                await activeScan?.value
+                await activeDiscovery?.value
+                await activeEnrich?.value
                 await activeChange?.value
                 try await watcher?.forget(source.id)
                 try await engine.removeSource(id: source.id)
@@ -650,12 +774,15 @@ final class AppModel: ObservableObject {
 
     private func searchFiles(_ request: SearchRequest, onUpdate: (([SearchResult]) -> Void)? = nil) async throws -> [SearchResult] {
         guard let nameReader, let contentReader else { return [] }
-        let sources = sources
+        let uncoveredSources = sources.filter { $0.lastScan == nil && !discoveredSourceIDs.contains($0.id) }
         let pipeline = FileSearchPipeline(
-            names: { try await nameReader.search($0) },
+            names: { nameReader.searchNamesFast($0) },
             content: { try await contentReader.search($0) },
-            metadata: { await MetadataFileSearch.search($0, sources: sources) },
-            folders: { try await nameReader.searchFolders($0) }
+            metadata: {
+                guard !uncoveredSources.isEmpty else { return [] }
+                return await MetadataFileSearch.search($0, sources: uncoveredSources)
+            },
+            folders: { nameReader.searchFoldersFast($0) }
         )
         return try await pipeline.search(request, onUpdate: onUpdate)
     }

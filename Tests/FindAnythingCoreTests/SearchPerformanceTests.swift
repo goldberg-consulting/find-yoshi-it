@@ -133,4 +133,96 @@ final class SearchPerformanceTests: XCTestCase {
         XCTAssertEqual(whileWriting.map(\.filename), ["quarterly-report.md"])
         try db.execute("ROLLBACK")
     }
+
+    func testScanDirectoriesCompositeIndexExistsAndUsedByQueryPlan() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let db = try Database(url: root.appendingPathComponent("index.sqlite"))
+        let indexes = try db.rows("SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='scan_directories'")
+        XCTAssertTrue(indexes.contains { $0.string("name") == "idx_scan_directories_source_done" })
+
+        let plan = try db.rows("""
+            EXPLAIN QUERY PLAN
+            SELECT relative_path FROM scan_directories
+            WHERE source_id='s1' AND done=0
+            ORDER BY CASE WHEN relative_path='Documents' OR relative_path LIKE 'Documents/%' THEN 0 ELSE 2 END, length(relative_path), relative_path
+            LIMIT 16
+            """)
+        let details = plan.map { $0.string("detail") }.joined(separator: " ")
+        XCTAssertTrue(details.contains("idx_scan_directories_source_done"), "Expected query plan to use idx_scan_directories_source_done, got: \(details)")
+    }
+
+    func testHotMetadataIndexSyncsIncrementallyAndSearchesFast() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).resolvingSymlinksInPath()
+        let folder = root.appendingPathComponent("workspace")
+        try FileManager.default.createDirectory(at: folder.appendingPathComponent("Finance/Q4"), withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        for i in 0..<250 {
+            try Data("Note \(i)".utf8).write(to: folder.appendingPathComponent("Finance/Q4/memo-\(i).md"))
+        }
+        try Data("Budget summary".utf8).write(to: folder.appendingPathComponent("Finance/Q4/quarterly-budget.md"))
+
+        let dbURL = root.appendingPathComponent("index.sqlite")
+        let engine = try SearchEngine(databaseURL: dbURL)
+        let source = try await engine.addSource(url: folder)
+        try await engine.discover(sourceID: source.id)
+
+        XCTAssertEqual(engine.hotIndex.fileCount, 251)
+        XCTAssertGreaterThanOrEqual(engine.hotIndex.folderCount, 3)
+
+        let start = ContinuousClock.now
+        let nameHits = engine.searchNamesFast(SearchRequest(query: "quarterly-budget", mode: .names))
+        let folderHits = engine.searchFoldersFast(SearchRequest(query: "Finance", mode: .names))
+        let elapsed = start.duration(to: .now)
+
+        XCTAssertEqual(nameHits.first?.filename, "quarterly-budget.md")
+        XCTAssertEqual(folderHits.first?.filename, "Finance")
+        XCTAssertLessThan(elapsed, .milliseconds(50))
+
+        // Reopening loads the hot index from SQLite automatically.
+        let reopened = try SearchEngine(databaseURL: dbURL, readOnly: true)
+        XCTAssertEqual(reopened.hotIndex.fileCount, 251)
+        let persistedNames = reopened.searchNamesFast(SearchRequest(query: "quarterly-budget", mode: .names))
+        XCTAssertEqual(persistedNames.first?.filename, "quarterly-budget.md")
+
+        // Removing the source removes its entries from the hot index immediately.
+        try await engine.removeSource(id: source.id)
+        XCTAssertEqual(engine.hotIndex.fileCount, 0)
+        XCTAssertEqual(engine.hotIndex.folderCount, 0)
+    }
+
+    func testNamesModeGatesOutBGERerankingWhileHybridAndSemanticKeepIt() {
+        let twoWord = "quarterly budget"
+        let oneWord = "quarterly"
+
+        XCTAssertFalse(SearchEngine.shouldRerank(SearchRequest(query: twoWord, mode: .names), query: twoWord, hasEmbedding: true))
+        XCTAssertFalse(SearchEngine.shouldRerank(SearchRequest(query: twoWord, mode: .exact), query: twoWord, hasEmbedding: true))
+        XCTAssertTrue(SearchEngine.shouldRerank(SearchRequest(query: twoWord, mode: .hybrid), query: twoWord, hasEmbedding: true))
+        XCTAssertTrue(SearchEngine.shouldRerank(SearchRequest(query: twoWord, mode: .semantic), query: twoWord, hasEmbedding: true))
+
+        var namesOnlyHybrid = SearchRequest(query: twoWord, mode: .hybrid)
+        namesOnlyHybrid.namesOnly = true
+        XCTAssertFalse(SearchEngine.shouldRerank(namesOnlyHybrid, query: twoWord, hasEmbedding: true))
+        XCTAssertFalse(SearchEngine.shouldRerank(SearchRequest(query: oneWord, mode: .hybrid), query: oneWord, hasEmbedding: true))
+        XCTAssertFalse(SearchEngine.shouldRerank(SearchRequest(query: twoWord, mode: .hybrid), query: twoWord, hasEmbedding: false))
+    }
+
+    func testNetworkSourceSearchSkipsSynchronousFilesystemChecks() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let dbURL = root.appendingPathComponent("index.sqlite")
+        do {
+            let db = try Database(url: dbURL)
+            try db.execute("INSERT INTO sources(id,name,path,kind,availability,exclusions,identity) VALUES('nas1','Office NAS','/Volumes/UnreachableNAS','network','online','[]','smbfs|nas|share')")
+            try db.execute("INSERT INTO folders(source_id,relative_path,name,generation) VALUES('nas1','Reports','Reports','g1')")
+            try db.execute("INSERT INTO files(id,source_id,relative_path,name,ext,is_document,size,mtime,ctime,generation,status) VALUES(1,'nas1','Reports/nas-plan.md','nas-plan.md','md',1,42,1000,1000,'g1','indexed')")
+        }
+        let engine = try SearchEngine(databaseURL: dbURL)
+        let files = try await engine.search(SearchRequest(query: "nas-plan", mode: .names))
+        XCTAssertEqual(files.map(\.filename), ["nas-plan.md"])
+        XCTAssertEqual(files.first?.availability, .online, "Network search must not stall on or downgrade via synchronous access()")
+        let folders = try await engine.searchFolders(SearchRequest(query: "Reports", mode: .names))
+        XCTAssertEqual(folders.map(\.filename), ["Reports"])
+    }
 }

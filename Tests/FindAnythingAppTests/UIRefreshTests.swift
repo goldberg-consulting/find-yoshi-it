@@ -129,6 +129,47 @@ final class UIRefreshTests: XCTestCase {
     }
 
     @MainActor
+    func testEnterToOpenResolvesDisplayedResultEvenWhileSearching() {
+        let model = AppModel()
+        let doc = SearchResult(
+            fileID: 42,
+            sourceID: "s",
+            sourceName: "Docs",
+            filename: "budget.md",
+            path: "/tmp/budget.md",
+            fileExtension: "md",
+            modifiedAt: Date()
+        )
+        model.results = [doc]
+        model.selectedID = doc.id
+        model.isSearching = true
+
+        let target = SearchPaneNavigation.resolveOpenTarget(
+            selectedApplicationPath: nil,
+            applicationResults: model.applicationResults,
+            selectedResult: model.selectedResult
+        )
+        XCTAssertEqual(target, .document(doc))
+
+        let app = ApplicationRecord(path: "/Applications/Notes.app", name: "Notes")
+        model.applicationResults = [app]
+        let appTarget = SearchPaneNavigation.resolveOpenTarget(
+            selectedApplicationPath: app.path,
+            applicationResults: model.applicationResults,
+            selectedResult: model.selectedResult
+        )
+        XCTAssertEqual(appTarget, .application(app))
+
+        model.selectedID = nil
+        let emptyTarget = SearchPaneNavigation.resolveOpenTarget(
+            selectedApplicationPath: nil,
+            applicationResults: model.applicationResults,
+            selectedResult: model.selectedResult
+        )
+        XCTAssertNil(emptyTarget)
+    }
+
+    @MainActor
     func testFileIconCacheResolvesOfflineIconsWithoutDiskIOAndCachesOnlineFiles() async {
         _ = NSApplication.shared
         let cache = FileIconCache(countLimit: 32)

@@ -66,7 +66,7 @@ final class Database {
             );
             CREATE TABLE IF NOT EXISTS files(
                 id INTEGER PRIMARY KEY, source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
-                relative_path TEXT NOT NULL, name TEXT NOT NULL, ext TEXT NOT NULL, size INTEGER NOT NULL,
+                relative_path TEXT NOT NULL, name TEXT NOT NULL, ext TEXT NOT NULL, is_document INTEGER NOT NULL DEFAULT 0, size INTEGER NOT NULL,
                 mtime REAL NOT NULL, ctime REAL NOT NULL DEFAULT 0, generation TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'queued',
                 detail TEXT, content_id INTEGER REFERENCES contents(id), fingerprint TEXT,
                 indexed_at REAL, indexed_mtime REAL, UNIQUE(source_id,relative_path)
@@ -109,10 +109,12 @@ final class Database {
                 relative_path TEXT NOT NULL, name TEXT NOT NULL, generation TEXT NOT NULL,
                 PRIMARY KEY(source_id,relative_path)
             );
+            CREATE INDEX IF NOT EXISTS folders_name_lower ON folders(lower(name));
             CREATE TABLE IF NOT EXISTS scan_directories(
                 source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE, relative_path TEXT NOT NULL,
                 done INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(source_id,relative_path)
             );
+            CREATE INDEX IF NOT EXISTS idx_scan_directories_source_done ON scan_directories(source_id, done, relative_path);
             CREATE TABLE IF NOT EXISTS vectors(
                 passage_id INTEGER PRIMARY KEY REFERENCES passages(id) ON DELETE CASCADE,
                 model TEXT NOT NULL, vector BLOB NOT NULL
@@ -137,16 +139,31 @@ final class Database {
         if try !rows("PRAGMA table_info(files)").contains(where: { $0.string("name") == "ctime" }) {
             try execute("ALTER TABLE files ADD COLUMN ctime REAL NOT NULL DEFAULT 0")
         }
-        if try rows("SELECT key FROM settings WHERE key='dependency-search-defaults-v1'").isEmpty {
+        if try !rows("PRAGMA table_info(files)").contains(where: { $0.string("name") == "is_document" }) {
+            try execute("ALTER TABLE files ADD COLUMN is_document INTEGER NOT NULL DEFAULT 0")
+        }
+        if try rows("SELECT key FROM settings WHERE key='files-is-document-v1'").isEmpty {
+            let extensions = SearchPresentation.documentExtensions.sorted()
+            let placeholders = extensions.map { _ in "?" }.joined(separator: ",")
             try transaction {
+                try execute("UPDATE files SET is_document=CASE WHEN lower(ext) IN (\(placeholders)) THEN 1 ELSE 0 END", extensions.map(SQLValue.text))
+                try execute("INSERT INTO settings(key,value) VALUES('files-is-document-v1','1')")
+            }
+        }
+        if try rows("SELECT key FROM settings WHERE key='default-pruned-dirs-v1'").isEmpty {
+            let legacyDefaults: [Set<String>] = [
+                Set([".git", ".build", ".DS_Store"]),
+                Set([".git", "node_modules", ".build", ".DS_Store"])
+            ]
+            try transaction {
+                let updated = String(decoding: try JSONEncoder().encode(SourceRecord.defaultExclusions), as: UTF8.self)
                 for row in try rows("SELECT id,exclusions FROM sources") {
                     guard let data = row.string("exclusions").data(using: .utf8),
                           let exclusions = try? JSONDecoder().decode([String].self, from: data),
-                          Set(exclusions) == Set([".git", "node_modules", ".build", ".DS_Store"]) else { continue }
-                    let updated = String(decoding: try JSONEncoder().encode(exclusions.filter { $0 != "node_modules" }), as: UTF8.self)
+                          legacyDefaults.contains(Set(exclusions)) else { continue }
                     try execute("UPDATE sources SET exclusions=? WHERE id=?", [.text(updated), .text(row.string("id"))])
                 }
-                try execute("INSERT INTO settings(key,value) VALUES('dependency-search-defaults-v1','1')")
+                try execute("INSERT OR REPLACE INTO settings(key,value) VALUES('default-pruned-dirs-v1','1')")
             }
         }
         try executeScript("""
@@ -377,6 +394,9 @@ final class Database {
 
     var lastID: Int64 { sqlite3_last_insert_rowid(handle) }
     var changes: Int { Int(sqlite3_changes(handle)) }
+    func dataVersion() throws -> Int64 {
+        try rows("PRAGMA data_version").first?.int("data_version") ?? 0
+    }
     func transaction<T>(_ body: () throws -> T) throws -> T {
         try execute("BEGIN IMMEDIATE")
         do { let result = try body(); try execute("COMMIT"); return result }

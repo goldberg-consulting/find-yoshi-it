@@ -3,6 +3,8 @@ import Darwin
 
 public actor SearchEngine {
     let database: Database
+    public nonisolated let hotIndex: HotMetadataIndex
+    let usesSharedHotIndex: Bool
     let encoder = SemanticEncoder()
     lazy var retrievalEmbedding = RetrievalEmbedding()
     var activeScans = Set<String>()
@@ -13,10 +15,50 @@ public actor SearchEngine {
     let onAccessRevoked: (@Sendable (Int64) -> Void)?
     var revokedFiles: [Int64: Date] = [:]
 
-    public init(databaseURL: URL, readOnly: Bool = false, onAccessRevoked: (@Sendable (Int64) -> Void)? = nil) throws {
+    public init(databaseURL: URL, readOnly: Bool = false, hotIndex: HotMetadataIndex? = nil, onAccessRevoked: (@Sendable (Int64) -> Void)? = nil) throws {
         self.onAccessRevoked = onAccessRevoked
         self.databaseURL = databaseURL
         self.database = try Database(url:databaseURL, readOnly: readOnly)
+        if let hotIndex {
+            self.hotIndex = hotIndex
+            self.usesSharedHotIndex = true
+            if !hotIndex.isLoaded {
+                try hotIndex.load(from: self.database)
+            }
+        } else {
+            let local = HotMetadataIndex()
+            try local.load(from: self.database)
+            self.hotIndex = local
+            self.usesSharedHotIndex = false
+        }
+    }
+
+    func syncHotIndexIfNeeded() throws {
+        guard !usesSharedHotIndex else { return }
+        let version = try database.dataVersion()
+        if !hotIndex.isLoaded || version != hotIndex.lastDataVersion {
+            try hotIndex.load(from: database)
+        }
+    }
+
+    func hotSourceEntry(from row: SQLRow) -> HotSourceEntry {
+        HotSourceEntry(
+            id: row.string("id"),
+            name: row.string("name"),
+            path: row.string("path"),
+            kind: SourceKind(rawValue: row.string("kind")) ?? .local,
+            availability: SourceAvailability(rawValue: row.string("availability")) ?? .offline,
+            paused: row.int("paused") != 0,
+            allowsOfflineContent: row.int("offline_content") != 0
+        )
+    }
+
+    func syncHotSource(_ sourceID: String) throws {
+        guard let row = try database.rows("SELECT id,name,path,kind,availability,paused,offline_content FROM sources WHERE id=?", [.text(sourceID)]).first else {
+            hotIndex.removeSource(sourceID, dataVersion: try? database.dataVersion())
+            return
+        }
+        hotIndex.upsertSource(hotSourceEntry(from: row), dataVersion: try? database.dataVersion())
     }
 
     public func invalidateAccess(fileID: Int64) throws {
@@ -71,11 +113,14 @@ public actor SearchEngine {
         }
         // Adding a remounted share reuses its catalog and independent permission scope.
         if let existing = try database.rows("SELECT id FROM sources WHERE identity=?",[.text(identity.identity)]).first {
-            try database.execute("UPDATE sources SET path=?,bookmark=?,availability='online',last_error=NULL WHERE id=?",[.text(root.path),bookmark(root),.text(existing.string("id"))])
-            return try source(existing.string("id"))
+            let existingID = existing.string("id")
+            try database.execute("UPDATE sources SET path=?,bookmark=?,availability='online',last_error=NULL WHERE id=?",[.text(root.path),bookmark(root),.text(existingID)])
+            try syncHotSource(existingID)
+            return try source(existingID)
         }
         let value = SourceRecord(name:root.lastPathComponent.isEmpty ? root.path : root.lastPathComponent,path:root.path,kind:identity.kind)
         try database.execute("INSERT INTO sources(id,name,path,kind,availability,exclusions,identity,bookmark) VALUES(?,?,?,?,?,?,?,?)",[.text(value.id),.text(value.name),.text(value.path),.text(value.kind.rawValue),.text(value.availability.rawValue),.text(encodeExclusions(value.exclusions)),.text(identity.identity),bookmark(root)])
+        try syncHotSource(value.id)
         return value
     }
 
@@ -105,6 +150,9 @@ public actor SearchEngine {
             }
             try cleanOrphans()
             try database.purgeDeletedText()
+            try hotIndex.reloadSource(source.id, from: database)
+        } else {
+            try syncHotSource(source.id)
         }
     }
 
@@ -114,11 +162,13 @@ public actor SearchEngine {
             try cleanOrphans()
         }
         try database.purgeDeletedText()
+        hotIndex.removeSource(id, dataVersion: try? database.dataVersion())
     }
 
     public func setSourcePaused(id: String, paused: Bool) throws {
         try database.execute("UPDATE sources SET paused=? WHERE id=?",[.integer(paused ? 1:0),.text(id)])
         _ = try probe(try rawSource(id))
+        try syncHotSource(id)
     }
 
     /// Saved identities survive disconnects and restarts; paused scopes never reconnect.
@@ -157,9 +207,11 @@ public actor SearchEngine {
                   current.string("identity") == row.string("identity") else { continue }
             if let available {
                 try database.execute("UPDATE sources SET path=?,availability=?,last_error=NULL WHERE id=?", [.text(available.path), .text(current.int("paused") == 1 ? "paused" : "online"), .text(id)])
+                try syncHotSource(id)
             } else {
                 if denied { try revokeSource(id) }
                 try database.execute("UPDATE sources SET availability=? WHERE id=?", [.text(current.int("paused") == 1 ? "paused" : "offline"), .text(id)])
+                try syncHotSource(id)
             }
         }
     }
@@ -203,12 +255,14 @@ public actor SearchEngine {
                     continue
                 }
                 try database.execute("UPDATE sources SET path=?,availability=?,last_error=NULL WHERE id=?",[.text(url.path),.text(row.int("paused") == 1 ? "paused":"online"),.text(row.string("id"))])
+                try syncHotSource(row.string("id"))
                 return url
             } catch {
                 if LocalFiles.permissionError(error) { try revokeSource(row.string("id")) }
             }
         }
         try database.execute("UPDATE sources SET availability='offline' WHERE id=?",[.text(row.string("id"))])
+        try syncHotSource(row.string("id"))
         return nil
     }
 
@@ -221,6 +275,7 @@ public actor SearchEngine {
             try cleanOrphans()
         }
         try database.purgeDeletedText()
+        try hotIndex.reloadSource(id, from: database)
     }
 
     func cleanOrphans() throws { try database.execute("DELETE FROM contents WHERE NOT EXISTS(SELECT 1 FROM files WHERE files.content_id=contents.id)") }

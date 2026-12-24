@@ -15,9 +15,13 @@ final class SearchPresentationTests: XCTestCase {
         try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
         try Data(text.utf8).write(to: file)
     }
-    private func indexed() async throws -> SearchEngine {
+    private func indexed(exclusions: [String]? = nil) async throws -> SearchEngine {
         let engine = try SearchEngine(databaseURL: root.appendingPathComponent("index/db.sqlite"))
-        let source = try await engine.addSource(url: folder)
+        var source = try await engine.addSource(url: folder)
+        if let exclusions {
+            source.exclusions = exclusions
+            try await engine.updateSource(source)
+        }
         try await engine.scan(sourceID: source.id)
         return engine
     }
@@ -35,10 +39,51 @@ final class SearchPresentationTests: XCTestCase {
         XCTAssertTrue(other.allSatisfy { $0.fileExtension == "swift" })
     }
 
+    func testPhaseOnePrunesDefaultJunkDirectoriesUnlessAddedAsRoot() async throws {
+        try write("src/app.md", text: "Application architecture notes")
+        try write("docs/guide.md", text: "User guide")
+        let junkPaths = [
+            "node_modules/pkg/index.js",
+            ".venv/lib/site.py",
+            "venv/bin/activate",
+            "target/debug/app.d",
+            ".git/HEAD",
+            ".hg/dirstate",
+            ".svn/entries",
+            "__pycache__/mod.pyc",
+            ".build/debug.yaml",
+            "DerivedData/ModuleCache/cache.pcm",
+            ".next/static/chunk.js",
+            "Pods/Alamofire/Source.swift",
+            ".gradle/caches/build.bin",
+            ".cargo/registry/crate.rs"
+        ]
+        for path in junkPaths { try write(path, text: "junkartifactmarker") }
+
+        let engine = try await indexed()
+        let stats = try await engine.statistics()
+        XCTAssertEqual(stats.files, 2)
+        XCTAssertEqual(engine.hotIndex.fileCount, 2)
+
+        let junkHits = try await engine.search(SearchRequest(query: "junkartifactmarker", mode: .exact))
+        XCTAssertTrue(junkHits.isEmpty)
+        let nodeFolderHits = try await engine.searchFolders(SearchRequest(query: "node_modules"))
+        XCTAssertTrue(nodeFolderHits.isEmpty)
+
+        // Explicitly adding a dependency directory as its own source root must crawl and index it.
+        let explicitRoot = folder.appendingPathComponent("node_modules")
+        let explicitSource = try await engine.addSource(url: explicitRoot)
+        try await engine.scan(sourceID: explicitSource.id)
+        let explicitHits = try await engine.search(SearchRequest(query: "index.js", mode: .names, sourceID: explicitSource.id))
+        XCTAssertEqual(explicitHits.map(\.filename), ["index.js"])
+        let explicitContent = try await engine.search(SearchRequest(query: "junkartifactmarker", mode: .exact, sourceID: explicitSource.id))
+        XCTAssertEqual(explicitContent.map(\.filename), ["index.js"])
+    }
+
     func testDependencyDirectoriesHiddenUnlessExplicitlyRequested() async throws {
         try write("project.md")
         for path in [".venv/project.md", "venv/project.txt", "node_modules/project.md", ".node/project.md", "project.node"] { try write(path) }
-        let engine = try await indexed()
+        let engine = try await indexed(exclusions: [])
         let normal = try await engine.search(SearchRequest(query: "project", mode: .exact))
         XCTAssertEqual(normal.map(\.path), [folder.appendingPathComponent("project.md").path])
         let node = try await engine.search(SearchRequest(query: "node_modules", mode: .exact))
@@ -54,7 +99,7 @@ final class SearchPresentationTests: XCTestCase {
 
     func testExactDependencyFilenameIsAnExplicitRequest() async throws {
         try write(".venv/unique-module.py")
-        let engine = try await indexed()
+        let engine = try await indexed(exclusions: [])
         let broad = try await engine.search(SearchRequest(query: "unique"))
         XCTAssertTrue(broad.isEmpty)
         let explicit = try await engine.search(SearchRequest(query: "unique-module.py"))
@@ -175,28 +220,48 @@ final class SearchPresentationTests: XCTestCase {
         XCTAssertTrue(schemas.allSatisfy { $0.string("sql").contains("porter") })
     }
 
+    func testAllCategorySinglePassPreservesBothDocumentsAndOtherContent() async throws {
+        for index in 0..<25 {
+            try write("notes-\(index).md", text: "Background reference mentioning quantumbridge once.")
+        }
+        try write("quantumbridge.swift", text: "struct QuantumBridge { let token = \"quantumbridge\" }")
+        let engine = try await indexed()
+        let results = try await engine.search(SearchRequest(query: "quantumbridge", mode: .exact, limit: 10, category: .all))
+        XCTAssertEqual(results.first?.filename, "quantumbridge.swift")
+        XCTAssertTrue(results.contains { $0.fileExtension == "md" })
+    }
+
     func testNameModeStillAllowsExplicitDependencyPaths() async throws {
         try write("node_modules/example/index.js")
-        let engine = try await indexed()
+        let engine = try await indexed(exclusions: [])
         let results = try await engine.search(SearchRequest(query: "node_modules", mode: .names))
         XCTAssertEqual(results.map(\.filename), ["index.js"])
     }
 
-    func testOnlyUncustomizedLegacyDependencyExclusionIsMigrated() throws {
+    func testOnlyUncustomizedLegacyDefaultsAreUpgradedToPrunedDirectories() throws {
         let path = root.appendingPathComponent("migration.sqlite")
         do {
             let db = try Database(url: path)
-            for (id, exclusions) in [("old", [".git", "node_modules", ".build", ".DS_Store"]), ("custom", ["node_modules", "private"])] {
+            for (id, exclusions) in [
+                ("old-v1", [".git", ".build", ".DS_Store"]),
+                ("old-v0", [".git", "node_modules", ".build", ".DS_Store"]),
+                ("custom", ["node_modules", "private"])
+            ] {
                 let json = String(decoding: try JSONEncoder().encode(exclusions), as: UTF8.self)
                 try db.execute("INSERT INTO sources(id,name,path,kind,availability,exclusions,identity) VALUES(?,?,?,'local','online',?,?)", [.text(id), .text(id), .text(folder.path), .text(json), .text(id)])
             }
-            try db.execute("DELETE FROM settings WHERE key='dependency-search-defaults-v1'")
+            try db.execute("DELETE FROM settings WHERE key='default-pruned-dirs-v1'")
         }
         let reopened = try Database(url: path)
-        let old = try XCTUnwrap(reopened.rows("SELECT exclusions FROM sources WHERE id='old'").first)
-        XCTAssertFalse(old.string("exclusions").contains("node_modules"))
+        for id in ["old-v1", "old-v0"] {
+            let row = try XCTUnwrap(reopened.rows("SELECT exclusions FROM sources WHERE id=?", [.text(id)]).first)
+            XCTAssertTrue(row.string("exclusions").contains("node_modules"))
+            XCTAssertTrue(row.string("exclusions").contains(".venv"))
+            XCTAssertTrue(row.string("exclusions").contains("DerivedData"))
+        }
         let custom = try XCTUnwrap(reopened.rows("SELECT exclusions FROM sources WHERE id='custom'").first)
-        XCTAssertTrue(custom.string("exclusions").contains("node_modules"))
+        XCTAssertTrue(custom.string("exclusions").contains("private"))
+        XCTAssertFalse(custom.string("exclusions").contains("DerivedData"))
     }
 
     func testCommonDocumentClassification() {

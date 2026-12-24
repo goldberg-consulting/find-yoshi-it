@@ -69,4 +69,26 @@ final class MetadataFileSearchTests: XCTestCase {
         XCTAssertNil(MetadataFileSearch.result(path: file.path, request: SearchRequest(query: "notes", sourceID: "different"), sources: [source]))
         XCTAssertNil(MetadataFileSearch.result(path: file.path, request: SearchRequest(query: "notes", category: .other), sources: [source]))
     }
+
+    @MainActor
+    func testMetadataFileSearchSkipsSourcesWithCompletedInitialScan() async {
+        let scanned = SourceRecord(name: "Scanned", path: "/tmp/scanned", lastScan: Date())
+        let fresh = SourceRecord(name: "Fresh", path: "/tmp/fresh", lastScan: nil)
+        let network = SourceRecord(name: "NAS", path: "/Volumes/NAS", kind: .network, lastScan: nil)
+
+        let eligible = MetadataFileSearch.eligibleSources(
+            for: SearchRequest(query: "report", mode: .names),
+            sources: [scanned, fresh, network]
+        )
+        XCTAssertEqual(eligible.map(\.id), [fresh.id])
+
+        // When all sources already completed initial discovery, MetadataFileSearch returns immediately.
+        let start = ContinuousClock.now
+        let results = await MetadataFileSearch.search(
+            SearchRequest(query: "report", mode: .names),
+            sources: [scanned]
+        )
+        XCTAssertTrue(results.isEmpty)
+        XCTAssertLessThan(start.duration(to: .now), .milliseconds(50))
+    }
 }

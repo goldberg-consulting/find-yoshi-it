@@ -19,6 +19,7 @@ extension SearchEngine {
             try database.execute("UPDATE sources SET paused=1,availability='paused' WHERE id=?", [.text(broad.string("id"))])
             try database.execute("INSERT INTO settings(key,value) VALUES('personal-sources-v1','1')")
         }
+        try syncHotSource(broad.string("id"))
         return added
     }
 }

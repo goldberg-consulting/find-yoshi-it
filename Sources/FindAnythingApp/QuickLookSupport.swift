@@ -50,6 +50,23 @@ enum SearchPaneNavigation {
         let target = min(max(start + offset, 0), items.count - 1)
         return items[target]
     }
+
+    /// Resolve Enter-to-open target immediately whenever a displayed result is selected,
+    /// without blocking on in-flight background search channels.
+    static func resolveOpenTarget(
+        selectedApplicationPath: String?,
+        applicationResults: [ApplicationRecord],
+        selectedResult: SearchResult?
+    ) -> SearchPaneNavItem? {
+        if let appPath = selectedApplicationPath,
+           let app = applicationResults.first(where: { $0.path == appPath }) {
+            return .application(app)
+        }
+        if let result = selectedResult {
+            return .document(result)
+        }
+        return nil
+    }
 }
 
 /// Coordinates macOS Quick Look (`QLPreviewPanel`) for the Library window.
