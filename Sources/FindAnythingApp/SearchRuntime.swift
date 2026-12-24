@@ -105,7 +105,7 @@ final class SearchRuntime: NSObject, ObservableObject, NSMenuDelegate {
             else { try SMAppService.mainApp.register() }
             refreshLoginStatus()
             if SMAppService.mainApp.status == .requiresApproval {
-                loginError = "Approve Find Yoshi IT in System Settings → General → Login Items."
+                loginError = "Approve Trove in System Settings → General → Login Items."
                 SMAppService.openSystemSettingsLoginItems()
             }
         } catch { loginError = "Could not change launch at login. \(error.localizedDescription)" }
@@ -114,8 +114,8 @@ final class SearchRuntime: NSObject, ObservableObject, NSMenuDelegate {
 
     private func makeStatusMenu() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        item.button?.image = NSImage(systemSymbolName: "magnifyingglass", accessibilityDescription: "Find Yoshi IT Quick Search")
-        item.button?.toolTip = "Find Yoshi IT · Command–Space"
+        item.button?.image = NSImage(systemSymbolName: "magnifyingglass", accessibilityDescription: "Trove Quick Search")
+        item.button?.toolTip = "Trove · Command–Space"
         let menu = NSMenu()
         menu.delegate = self
         func add(_ title: String, _ action: Selector) -> NSMenuItem {
@@ -132,7 +132,7 @@ final class SearchRuntime: NSObject, ObservableObject, NSMenuDelegate {
         _ = add("Quick Search Settings…", #selector(showSetup))
         loginMenuItem = add("Launch at Login", #selector(toggleLogin))
         menu.addItem(.separator())
-        _ = add("Quit Find Yoshi IT", #selector(quit))
+        _ = add("Quit Trove", #selector(quit))
         item.menu = menu
         statusItem = item
     }
@@ -162,7 +162,7 @@ private struct ShortcutSetupView: View {
                 Button("Try Again") { runtime.retryShortcut() }
             }
             Divider()
-            Toggle("Launch Find Yoshi IT when I log in", isOn: Binding(get: { runtime.loginEnabled }, set: { _ in runtime.toggleLogin() }))
+            Toggle("Launch Trove when I log in", isOn: Binding(get: { runtime.loginEnabled }, set: { _ in runtime.toggleLogin() }))
                 .font(.system(size: 12))
             Text("Closing the library keeps Quick Search available. Use the menu bar icon to reopen the library or quit.")
                 .font(.system(size: 11)).foregroundStyle(.secondary)

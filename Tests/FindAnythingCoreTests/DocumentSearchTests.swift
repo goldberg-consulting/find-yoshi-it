@@ -18,8 +18,28 @@ final class DocumentSearchTests: XCTestCase {
         XCTAssertNil(RetrievalEmbedding(directory: URL(fileURLWithPath: "/nonexistent-model-" + UUID().uuidString)))
     }
 
+    func testModelDirectoryEnvironmentPreferenceAndFallback() {
+        XCTAssertNil(RetrievalEmbedding.configuredModelDirectory(environment: [:]))
+        XCTAssertNil(RetrievalEmbedding.configuredModelDirectory(environment: ["TROVE_MODEL_DIR": "", "FINDYOSHI_MODEL_DIR": ""]))
+        XCTAssertEqual(
+            RetrievalEmbedding.configuredModelDirectory(environment: ["FINDYOSHI_MODEL_DIR": "/tmp/legacy-model"])?.path,
+            "/tmp/legacy-model"
+        )
+        XCTAssertEqual(
+            RetrievalEmbedding.configuredModelDirectory(environment: ["TROVE_MODEL_DIR": "", "FINDYOSHI_MODEL_DIR": "/tmp/legacy-model"])?.path,
+            "/tmp/legacy-model"
+        )
+        XCTAssertEqual(
+            RetrievalEmbedding.configuredModelDirectory(environment: [
+                "TROVE_MODEL_DIR": "/tmp/trove-model",
+                "FINDYOSHI_MODEL_DIR": "/tmp/legacy-model"
+            ])?.path,
+            "/tmp/trove-model"
+        )
+    }
+
     func testNativeModelAndTokenizerParityWhenInstalled() throws {
-        guard let root = ProcessInfo.processInfo.environment["FINDYOSHI_MODEL_DIR"] else { throw XCTSkip("Optional local model assets not configured") }
+        guard let root = RetrievalEmbedding.configuredModelDirectory()?.path else { throw XCTSkip("Optional local model assets not configured") }
         let model = try XCTUnwrap(RetrievalEmbedding())
         let vocab = try String(contentsOfFile: root + "/vocab.txt", encoding: .utf8)
         let tokenizer = WordPieceTokenizer(vocabulary: vocab.components(separatedBy: .newlines))
