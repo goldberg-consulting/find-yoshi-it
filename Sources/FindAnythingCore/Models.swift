@@ -8,10 +8,8 @@ public enum SearchMode: String, Codable, Sendable, CaseIterable { case names, hy
 public struct SourceRecord: Identifiable, Codable, Sendable, Equatable {
     public static let defaultExclusions: [String] = [
         ".git", ".hg", ".svn",
-        "node_modules", ".venv", "venv", "__pycache__", ".pytest_cache", ".mypy_cache",
-        "target", ".build", ".swiftpm", "DerivedData",
-        ".next", ".nuxt", ".turbo", ".parcel-cache",
-        "Pods", ".gradle", ".cargo", ".terraform", ".cache",
+        "target", ".build"
+    ] + IgnoreRules.defaultInstallableDirectoryExclusions + [
         ".DS_Store"
     ]
 

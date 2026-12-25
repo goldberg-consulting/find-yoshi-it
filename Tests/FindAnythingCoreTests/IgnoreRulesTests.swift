@@ -223,4 +223,259 @@ final class IgnoreRulesTests: XCTestCase {
         XCTAssertTrue(IgnoreRules.hasNoIndexAncestor(relativePath: "blocked/sub/leaf", root: root, cache: cache))
         XCTAssertEqual(cache.probeCount, probesAfterBlocked)
     }
+
+    func test_computationalAndNodeInstallableDirectoriesAndArtifacts_areIgnoredWithoutFalsePositives() {
+        let ignoredPaths = [
+            // Node / JS / TS / Bun / Deno installables & build caches
+            "repo/node_modules/lodash/index.js",
+            "Users/eli/.npm/_cacache/content-v2/sha512/abc",
+            "Users/eli/.pnpm-store/v3/files/pkg.js",
+            "Users/eli/.yarn/cache/react.zip",
+            "Users/eli/.nvm/versions/node/v22.0.0/bin/node",
+            "Users/eli/.bun/install/cache/pkg.js",
+            "Users/eli/.deno/deps/https/mod.ts",
+            "web/bower_components/jquery/jquery.js",
+            "web/.next/static/chunks/main.js",
+            "web/.vite/deps/chunk.js",
+            "web/dist/_npm/@observablehq/plot.js",
+            "docs/.observablehq/cache/data.json",
+            "repo/bun.lock",
+            "repo/bun.lockb",
+            "repo/.pnp.cjs",
+            "repo/dist/app.bundle.js",
+            "repo/dist/123.chunk.js",
+            "repo/dist/index.min.mjs",
+            "repo/dist/index.d.ts.map",
+            "repo/tsconfig.tsbuildinfo",
+
+            // Python / Conda / Jupyter / Data Science installables
+            "proj/.venv/lib/python3.12/site-packages/numpy/__init__.py",
+            "proj/.venv-docx/lib/python3.14/site-packages/docx/api.py",
+            "proj/venv-3.12/bin/python",
+            "proj/venv_ml/lib/python3.11/site-packages/torch.py",
+            "custom_env/lib/python3.12/site-packages/pandas/core.py",
+            "proj/__pycache__/model.cpython-312.pyc",
+            "proj/model.pyc",
+            "dist/pkg-1.0.0-py3-none-any.whl",
+            "proj/pkg.egg-info/PKG-INFO",
+            "proj/pkg-1.0.dist-info/METADATA",
+            "proj/.ruff_cache/0.8.0/abc",
+            "proj/.ipynb_checkpoints/analysis-checkpoint.ipynb",
+            "Users/eli/miniconda3/envs/ds/lib/python3.12/os.py",
+            "Users/eli/.pyenv/versions/3.12.1/lib/site.py",
+            "Users/eli/.uv/cache/wheels/pkg.whl",
+            "proj/uv.lock",
+
+            // R / Julia / Rust / Go / JVM / .NET / Homebrew / macOS caches
+            "rproj/renv/library/R-4.4/aarch64/dplyr/R/dplyr",
+            "rproj/.Rproj.user/shared/notebooks/note.nb.html",
+            "rproj/renv.lock",
+            "Users/eli/.julia/packages/DataFrames/src/DataFrames.jl",
+            "Users/eli/.cargo/registry/src/crate/lib.rs",
+            "Users/eli/.rustup/toolchains/stable/lib/core.rs",
+            "go/pkg/mod/github.com/foo/bar@v1.0.0/bar.go",
+            "Users/eli/.m2/repository/org/apache/pom.xml",
+            "Users/eli/.nuget/packages/newtonsoft.json/lib.dll",
+            "opt/homebrew/Cellar/go/1.26.2/libexec/src/fmt/print.go",
+            "opt/homebrew/Caskroom/cursor/1.0/info.txt",
+            "Users/eli/Library/Caches/pip/http/entry",
+            "Users/eli/Library/Developer/Xcode/DerivedData/App/Build/main.o",
+            "ios/Pods/Alamofire/Source/Session.swift",
+            "ios/App.app.dSYM/Contents/Info.plist"
+        ]
+        for path in ignoredPaths {
+            XCTAssertTrue(
+                IgnoreRules.shouldIgnore(relativePath: path) || IgnoreRules.shouldIgnoreDirectoryPath(path),
+                "Expected '\(path)' to match IgnoreRules hygiene"
+            )
+            XCTAssertTrue(
+                SearchPresentation.isExcluded(path, patterns: SourceRecord.defaultExclusions),
+                "Expected '\(path)' to be excluded by SourceRecord.defaultExclusions"
+            )
+        }
+
+        // User source files and ordinary personal folders must remain searchable.
+        let allowedPaths = [
+            "observable-dataframe/src/index.js",
+            "measured.one.business/src/roiInterpretation.js",
+            "components-g/components/cohort/companion-funnels.js",
+            "analysis/model.py",
+            "analysis/notebook.ipynb",
+            "rproj/analysis.R",
+            "rproj/renv-notes.md",
+            "Documents/venv-setup-guide.md",
+            "Documents/venv_migration.py",
+            "Documents/pods/podcast-notes.md",
+            "Documents/cellar/wine-inventory.md",
+            "Documents/Target/Q4-budget.xlsx"
+        ]
+        for path in allowedPaths {
+            XCTAssertFalse(IgnoreRules.shouldIgnore(relativePath: path), "Did not expect '\(path)' to be unconditionally ignored")
+            XCTAssertFalse(IgnoreRules.shouldIgnoreDirectoryPath(path), "Did not expect '\(path)' to match ignored installable directories")
+            XCTAssertFalse(
+                SearchPresentation.isExcluded(path, patterns: SourceRecord.defaultExclusions),
+                "Did not expect '\(path)' to be excluded by SourceRecord.defaultExclusions"
+            )
+        }
+    }
+
+    func test_searchEngineScan_skipsInstallablesWithDefaultsAndMarkerEnvironmentsAlways() async throws {
+        let workspace = FileManager.default.temporaryDirectory.appendingPathComponent("InstallableScan-\(UUID().uuidString)", isDirectory: true)
+        let sourceDir = workspace.appendingPathComponent("workspace", isDirectory: true)
+        let indexURL = workspace.appendingPathComponent("index/catalog.sqlite")
+        try FileManager.default.createDirectory(at: sourceDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: workspace) }
+
+        func write(_ rel: String, _ content: String) throws {
+            let url = sourceDir.appendingPathComponent(rel)
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data(content.utf8).write(to: url)
+        }
+
+        // Real user source and docs that MUST be indexed.
+        try write("src/roiInterpretation.js", "export function roiSignal() { return 'userjskeep'; }")
+        try write("src/forecast.py", "def run_forecast(): return 'userpykeep'")
+        try write("docs/venv-setup-guide.md", "How to configure python virtualenvs: userdockeep.")
+
+        // Named installable directories that MUST be skipped under default exclusions.
+        try write("node_modules/pkg/index.js", "nodemodulessecret")
+        try write(".npm/cache/entry.json", "npmcachesecret")
+        try write(".venv-docx/lib/python3.14/site-packages/docx.py", "venvdocxsecret")
+        try write("opt/homebrew/Cellar/tool/README.md", "homebrewsecret")
+        try write("rproj/renv/library/pkg/index.R", "renvlibsecret")
+        try write("Users/eli/Library/Caches/tool/data.txt", "libcachesecret")
+
+        // Custom-named virtualenvs and caches detected via markers with zero extra syscalls.
+        try write("staging_env/pyvenv.cfg", "home = /usr/bin\n")
+        try write("staging_env/lib/custom_pkg.py", "pyvenvmarkersecret")
+        try write("ds_conda_env/conda-meta/history", "==> 2026-01-01 <==\n")
+        try write("ds_conda_env/lib/conda_pkg.py", "condamarkersecret")
+        try write("custom_tool_cache/CACHEDIR.TAG", "Signature: 8a477f597d28d172789f06886806bc55\n")
+        try write("custom_tool_cache/entry.txt", "cachedirtagsecret")
+
+        // Compiled/lockfile/bundle artifacts.
+        try write("uv.lock", "uvlocksecret")
+        try write("bun.lock", "bunlocksecret")
+        try write("src/module.pyc", "pycsecret")
+        try write("dist/app.bundle.js", "bundlejssecret")
+
+        let engine = try SearchEngine(databaseURL: indexURL)
+        let source = try await engine.addSource(url: sourceDir)
+        try await engine.scan(sourceID: source.id)
+
+        let stats = try await engine.statistics()
+        XCTAssertEqual(stats.files, 3)
+
+        for secret in [
+            "nodemodulessecret", "npmcachesecret", "venvdocxsecret", "homebrewsecret",
+            "renvlibsecret", "libcachesecret", "pyvenvmarkersecret", "condamarkersecret",
+            "cachedirtagsecret", "uvlocksecret", "bunlocksecret", "pycsecret", "bundlejssecret"
+        ] {
+            let hits = try await engine.search(SearchRequest(query: secret, mode: .exact))
+            XCTAssertTrue(hits.isEmpty, "Expected ignored installable token '\(secret)' to return no hits")
+        }
+
+        for expected in ["userjskeep", "userpykeep", "userdockeep"] {
+            let hits = try await engine.search(SearchRequest(query: expected, mode: .exact))
+            XCTAssertEqual(hits.count, 1, "Expected user source token '\(expected)' to remain searchable")
+        }
+
+        // Even when a source clears per-source exclusions, marker-detected environments
+        // (pyvenv.cfg, conda-meta, CACHEDIR.TAG) and compiled/lockfile/bundle artifacts stay ignored.
+        var emptyExclusionsSource = source
+        emptyExclusionsSource.exclusions = []
+        try await engine.updateSource(emptyExclusionsSource)
+        try await engine.scan(sourceID: source.id)
+
+        for unconditionalSecret in [
+            "pyvenvmarkersecret", "condamarkersecret", "cachedirtagsecret",
+            "uvlocksecret", "bunlocksecret", "pycsecret", "bundlejssecret"
+        ] {
+            let hits = try await engine.search(SearchRequest(query: unconditionalSecret, mode: .exact))
+            XCTAssertTrue(hits.isEmpty, "Expected unconditionally ignored token '\(unconditionalSecret)' to return no hits")
+        }
+    }
+
+    func test_resumedFrontierAndPurgeIgnoredEntries_removeInstallableNoise() async throws {
+        let workspace = FileManager.default.temporaryDirectory.appendingPathComponent("InstallablePurge-\(UUID().uuidString)", isDirectory: true)
+        let sourceDir = workspace.appendingPathComponent("root", isDirectory: true)
+        let indexURL = workspace.appendingPathComponent("index/catalog.sqlite")
+        try FileManager.default.createDirectory(at: sourceDir.appendingPathComponent("node_modules/pkg"), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: sourceDir.appendingPathComponent("opt/homebrew/Cellar/tool"), withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: workspace) }
+
+        try Data("Keep me searchable".utf8).write(to: sourceDir.appendingPathComponent("keep.md"))
+        try Data("NodeFrontierSecret".utf8).write(to: sourceDir.appendingPathComponent("node_modules/pkg/index.js"))
+        try Data("BrewFrontierSecret".utf8).write(to: sourceDir.appendingPathComponent("opt/homebrew/Cellar/tool/info.txt"))
+
+        let engine = try SearchEngine(databaseURL: indexURL)
+        let source = try await engine.addSource(url: sourceDir)
+
+        // Seed stale persisted frontier entries AND pre-existing indexed noise rows (simulating upgrade).
+        let db = try Database(url: indexURL)
+        try db.transaction {
+            try db.execute("UPDATE sources SET scan_generation='resumed-gen',scan_scopes=NULL,scan_incomplete=0 WHERE id=?", [.text(source.id)])
+            try db.execute("INSERT INTO scan_directories(source_id,relative_path,done) VALUES(?,'',0)", [.text(source.id)])
+            try db.execute("INSERT INTO scan_directories(source_id,relative_path,done) VALUES(?,'node_modules/pkg',0)", [.text(source.id)])
+            try db.execute("INSERT INTO scan_directories(source_id,relative_path,done) VALUES(?,'opt/homebrew/Cellar/tool',0)", [.text(source.id)])
+            try db.execute("INSERT INTO folders(source_id,relative_path,name,generation) VALUES(?,'node_modules/pkg','pkg','old')", [.text(source.id)])
+            try db.execute("INSERT INTO files(source_id,relative_path,name,ext,size,mtime,ctime,status,generation,is_document) VALUES(?,'node_modules/pkg/index.js','index.js','js',18,1,1,'indexed','old',0)", [.text(source.id)])
+            try db.execute("INSERT INTO files(source_id,relative_path,name,ext,size,mtime,ctime,status,generation,is_document) VALUES(?,'keep.md','keep.md','md',18,1,1,'indexed','old',1)", [.text(source.id)])
+        }
+
+        // Explicit purge removes pre-existing ignored rows without touching valid files.
+        let purged = try await engine.purgeIgnoredEntries(sourceID: source.id)
+        XCTAssertEqual(purged, 1)
+        let statsAfterPurge = try await engine.statistics()
+        XCTAssertEqual(statsAfterPurge.files, 1)
+
+        // Resumed scan prunes stale installable directories from scan_directories and indexes only keep.md.
+        try await engine.scan(sourceID: source.id)
+        let statsAfterScan = try await engine.statistics()
+        XCTAssertEqual(statsAfterScan.files, 1)
+        let leakedNode = try await engine.search(SearchRequest(query: "NodeFrontierSecret", mode: .exact))
+        let leakedBrew = try await engine.search(SearchRequest(query: "BrewFrontierSecret", mode: .exact))
+        XCTAssertTrue(leakedNode.isEmpty)
+        XCTAssertTrue(leakedBrew.isEmpty)
+        let kept = try await engine.search(SearchRequest(query: "Keep me searchable", mode: .exact))
+        XCTAssertEqual(kept.map(\.filename), ["keep.md"])
+    }
+
+    func test_databaseMigration_upgradesV1DefaultExclusionsWhilePreservingCustomExclusions() throws {
+        let workspace = FileManager.default.temporaryDirectory.appendingPathComponent("ExclusionMig-\(UUID().uuidString)", isDirectory: true)
+        let indexURL = workspace.appendingPathComponent("index/catalog.sqlite")
+        try FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: workspace) }
+
+        let v1Defaults = [
+            ".git", ".hg", ".svn",
+            "node_modules", ".venv", "venv", "__pycache__", ".pytest_cache", ".mypy_cache",
+            "target", ".build", ".swiftpm", "DerivedData",
+            ".next", ".nuxt", ".turbo", ".parcel-cache",
+            "Pods", ".gradle", ".cargo", ".terraform", ".cache",
+            ".DS_Store"
+        ]
+        let customExclusions = [".git", "my-custom-archive"]
+
+        do {
+            let db = try Database(url: indexURL)
+            let v1JSON = String(decoding: try JSONEncoder().encode(v1Defaults), as: UTF8.self)
+            let customJSON = String(decoding: try JSONEncoder().encode(customExclusions), as: UTF8.self)
+            try db.transaction {
+                try db.execute("DELETE FROM settings WHERE key='default-pruned-dirs-v2'")
+                try db.execute("INSERT INTO sources(id,name,path,kind,availability,exclusions,identity) VALUES('src-default','Default','/tmp/a','local','online',?,'src-default')", [.text(v1JSON)])
+                try db.execute("INSERT INTO sources(id,name,path,kind,availability,exclusions,identity) VALUES('src-custom','Custom','/tmp/b','local','online',?,'src-custom')", [.text(customJSON)])
+            }
+        }
+
+        // Re-opening Database triggers default-pruned-dirs-v2 migration.
+        let reopened = try Database(url: indexURL)
+        let defaultRow = try reopened.rows("SELECT exclusions FROM sources WHERE id='src-default'").first!
+        let customRow = try reopened.rows("SELECT exclusions FROM sources WHERE id='src-custom'").first!
+        let migratedDefault = try JSONDecoder().decode([String].self, from: Data(defaultRow.string("exclusions").utf8))
+        let preservedCustom = try JSONDecoder().decode([String].self, from: Data(customRow.string("exclusions").utf8))
+
+        XCTAssertEqual(migratedDefault, SourceRecord.defaultExclusions)
+        XCTAssertEqual(preservedCustom, customExclusions)
+    }
 }

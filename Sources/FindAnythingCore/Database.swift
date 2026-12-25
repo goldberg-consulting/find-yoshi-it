@@ -187,6 +187,30 @@ final class Database {
                 try execute("INSERT OR REPLACE INTO settings(key,value) VALUES('default-pruned-dirs-v1','1')")
             }
         }
+        if try rows("SELECT key FROM settings WHERE key='default-pruned-dirs-v2'").isEmpty {
+            let previousDefaults: [Set<String>] = [
+                Set([".git", ".build", ".DS_Store"]),
+                Set([".git", "node_modules", ".build", ".DS_Store"]),
+                Set([
+                    ".git", ".hg", ".svn",
+                    "node_modules", ".venv", "venv", "__pycache__", ".pytest_cache", ".mypy_cache",
+                    "target", ".build", ".swiftpm", "DerivedData",
+                    ".next", ".nuxt", ".turbo", ".parcel-cache",
+                    "Pods", ".gradle", ".cargo", ".terraform", ".cache",
+                    ".DS_Store"
+                ])
+            ]
+            try transaction {
+                let updated = String(decoding: try JSONEncoder().encode(SourceRecord.defaultExclusions), as: UTF8.self)
+                for row in try rows("SELECT id,exclusions FROM sources") {
+                    guard let data = row.string("exclusions").data(using: .utf8),
+                          let exclusions = try? JSONDecoder().decode([String].self, from: data),
+                          previousDefaults.contains(Set(exclusions)) else { continue }
+                    try execute("UPDATE sources SET exclusions=? WHERE id=?", [.text(updated), .text(row.string("id"))])
+                }
+                try execute("INSERT OR REPLACE INTO settings(key,value) VALUES('default-pruned-dirs-v2','1')")
+            }
+        }
         try executeScript("""
             CREATE INDEX IF NOT EXISTS files_name_lower ON files(lower(name));
             CREATE VIRTUAL TABLE IF NOT EXISTS file_name_grams USING fts5(name,content='files',content_rowid='id',tokenize='trigram');
