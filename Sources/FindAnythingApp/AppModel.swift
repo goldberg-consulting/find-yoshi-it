@@ -25,6 +25,13 @@ final class AppModel: ObservableObject {
     @Published var relatedResults: [SearchResult] = []
     @Published var selectedPassageID: Int64?
     @Published var showHealth = false
+    @Published var showDuplicates = false
+    @Published var duplicateReport: DuplicateReport?
+    @Published var duplicateProgress: DuplicateScanProgress?
+    @Published var isScanningDuplicates = false
+    @Published var duplicateOptions = DuplicateScanOptions()
+    @Published var duplicateError: String?
+    private var duplicateScanTask: Task<Void, Never>?
     @Published var isSearching = false
     @Published var searchStatus: String?
     @Published var progress: IndexProgress?
@@ -647,6 +654,77 @@ final class AppModel: ObservableObject {
         } catch { errorMessage = error.localizedDescription }
     }
 
+    func toggleBackupRole(_ source: SourceRecord) {
+        var updated = source
+        updated.role = source.role == .backup ? .primary : .backup
+        Task {
+            guard let engine else { return }
+            do {
+                try await engine.updateSource(updated)
+                await refresh()
+                if duplicateReport != nil {
+                    scanDuplicates()
+                }
+            } catch { errorMessage = error.localizedDescription }
+        }
+    }
+
+    func scanDuplicates() {
+        duplicateScanTask?.cancel()
+        guard let engine else { return }
+        let options = duplicateOptions
+        isScanningDuplicates = true
+        duplicateError = nil
+        duplicateProgress = DuplicateScanProgress(phase: "Starting duplicate scan", completed: 0, total: 1)
+        duplicateScanTask = Task { [weak self] in
+            guard let model = self else { return }
+            do {
+                let report = try await engine.inspectDuplicates(options: options) { [weak model] progress in
+                    await MainActor.run {
+                        model?.duplicateProgress = progress
+                    }
+                }
+                guard !Task.isCancelled else { return }
+                model.duplicateReport = report
+                model.isScanningDuplicates = false
+                model.duplicateProgress = nil
+            } catch is CancellationError {
+                model.isScanningDuplicates = false
+                model.duplicateProgress = nil
+            } catch {
+                model.isScanningDuplicates = false
+                model.duplicateProgress = nil
+                model.duplicateError = error.localizedDescription
+            }
+        }
+    }
+
+    func stopDuplicateScan() {
+        duplicateScanTask?.cancel()
+        duplicateScanTask = nil
+        isScanningDuplicates = false
+        duplicateProgress = nil
+    }
+
+    func revealPath(_ path: String) {
+        let url = URL(fileURLWithPath: path)
+        if FileManager.default.fileExists(atPath: path) {
+            NSWorkspace.shared.activateFileViewerSelecting([url])
+        } else {
+            let parent = url.deletingLastPathComponent()
+            if FileManager.default.fileExists(atPath: parent.path) {
+                NSWorkspace.shared.open(parent)
+            }
+        }
+    }
+
+    func openPath(_ path: String) {
+        let url = URL(fileURLWithPath: path)
+        if FileManager.default.fileExists(atPath: path) {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
     func remove(_ source: SourceRecord) {
         let activeDiscovery = activeDiscoverySourceIDs.contains(source.id) ? discoveryTask : nil
         let activeEnrich = activeEnrichSourceID == source.id ? enrichmentTask : nil
@@ -683,6 +761,7 @@ final class AppModel: ObservableObject {
         dateFilter = "any"
         searchCategory = category.fileCategory
         showHealth = false
+        showDuplicates = false
         results = documents
         applicationResults = applications
         if case .document(let document) = selected {

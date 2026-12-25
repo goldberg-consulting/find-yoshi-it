@@ -78,6 +78,8 @@ final class Database {
             CREATE INDEX IF NOT EXISTS files_content ON files(content_id);
             CREATE INDEX IF NOT EXISTS files_filter ON files(source_id,ext,mtime);
             CREATE INDEX IF NOT EXISTS files_recent ON files(mtime DESC);
+            CREATE INDEX IF NOT EXISTS files_size ON files(size);
+            CREATE INDEX IF NOT EXISTS files_fingerprint ON files(fingerprint) WHERE fingerprint IS NOT NULL AND fingerprint <> '';
             CREATE TABLE IF NOT EXISTS passages(
                 id INTEGER PRIMARY KEY AUTOINCREMENT, content_id INTEGER NOT NULL REFERENCES contents(id) ON DELETE CASCADE,
                 ordinal INTEGER NOT NULL, text TEXT NOT NULL, location TEXT NOT NULL,
@@ -156,6 +158,9 @@ final class Database {
         }
         if try !rows("PRAGMA table_info(sources)").contains(where: { $0.string("name") == "scan_scopes" }) {
             try execute("ALTER TABLE sources ADD COLUMN scan_scopes TEXT")
+        }
+        if try !rows("PRAGMA table_info(sources)").contains(where: { $0.string("name") == "role" }) {
+            try execute("ALTER TABLE sources ADD COLUMN role TEXT NOT NULL DEFAULT 'primary'")
         }
         if try !rows("PRAGMA table_info(files)").contains(where: { $0.string("name") == "ctime" }) {
             try execute("ALTER TABLE files ADD COLUMN ctime REAL NOT NULL DEFAULT 0")

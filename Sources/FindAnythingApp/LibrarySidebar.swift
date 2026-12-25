@@ -72,11 +72,22 @@ struct LibrarySidebar: View {
                 SidebarNavRow(
                     title: "All files",
                     symbol: "square.stack.3d.up",
-                    selected: model.sourceID == nil && !model.showHealth,
+                    selected: model.sourceID == nil && !model.showHealth && !model.showDuplicates,
                     count: model.statistics.files
                 ) {
                     model.sourceID = nil
                     model.showHealth = false
+                    model.showDuplicates = false
+                }
+
+                SidebarNavRow(
+                    title: "Duplicates",
+                    symbol: "doc.on.doc",
+                    selected: model.showDuplicates,
+                    count: model.duplicateReport?.redundantGroupCount
+                ) {
+                    model.showHealth = false
+                    model.showDuplicates = true
                 }
 
                 SidebarNavRow(
@@ -84,6 +95,7 @@ struct LibrarySidebar: View {
                     symbol: "waveform.path.ecg",
                     selected: model.showHealth
                 ) {
+                    model.showDuplicates = false
                     model.showHealth = true
                 }
             }
@@ -117,10 +129,11 @@ struct LibrarySidebar: View {
                     ForEach(model.sources) { source in
                         SidebarSourceRow(
                             source: source,
-                            selected: model.sourceID == source.id && !model.showHealth,
+                            selected: model.sourceID == source.id && !model.showHealth && !model.showDuplicates,
                             onSelect: {
                                 model.sourceID = source.id
                                 model.showHealth = false
+                                model.showDuplicates = false
                             }
                         )
                         .contextMenu {

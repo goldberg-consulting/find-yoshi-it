@@ -123,6 +123,11 @@ struct HealthView: View {
                 Image(systemName: source.kind == .network ? "network" : "folder").font(.system(size: 22, weight: .light)).foregroundStyle(Palette.accent)
                 VStack(alignment: .leading, spacing: 4) {
                     Text(source.name).font(.system(size: 14.5, weight: .semibold))
+                    if source.role == .backup {
+                        Label("Backup location (intentional copies)", systemImage: "externaldrive.badge.checkmark")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(Palette.accent)
+                    }
                     Text(source.path).font(.system(size: 11.5)).foregroundStyle(.secondary).textSelection(.enabled)
                 }
                 Spacer()
@@ -191,7 +196,11 @@ struct SourceSettingsView: View {
                 TextField("Display name", text: $source.name)
                 Toggle("Extract text from scans and images", isOn: $source.ocrEnabled)
                 Toggle("Show cached passages while offline", isOn: $source.allowsOfflineContent)
-            }.formStyle(.grouped).scrollDisabled(true).frame(height: 160)
+                Toggle("Treat as backup location", isOn: Binding(
+                    get: { source.role == .backup },
+                    set: { source.role = $0 ? .backup : .primary }
+                ))
+            }.formStyle(.grouped).scrollDisabled(true).frame(height: 196)
 
             VStack(alignment: .leading, spacing: 8) {
                 Text("Ignore categories").font(.system(size: 12, weight: .semibold))

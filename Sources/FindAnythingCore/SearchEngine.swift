@@ -113,6 +113,7 @@ public actor SearchEngine {
                     name: row.string("name"),
                     path: row.string("path"),
                     kind: SourceKind(rawValue: row.string("kind")) ?? .local,
+                    role: SourceRole(rawValue: row.optionalString("role") ?? "primary") ?? .primary,
                     availability: SourceAvailability(rawValue: row.string("availability")) ?? .offline,
                     lastScan: row.date("last_scan"),
                     lastError: row.optionalString("last_error"),
@@ -137,7 +138,7 @@ public actor SearchEngine {
         let byID = Dictionary(uniqueKeysWithValues:counts.map { ($0.string("source_id"),$0) })
         return try database.rows("SELECT * FROM sources ORDER BY name COLLATE NOCASE").map { row in
             let counts = byID[row.string("id")]
-            return SourceRecord(id:row.string("id"),name:row.string("name"),path:row.string("path"),kind:SourceKind(rawValue:row.string("kind")) ?? .local,availability:SourceAvailability(rawValue:row.string("availability")) ?? .offline,lastScan:row.date("last_scan"),lastError:row.optionalString("last_error"),exclusions:decodeExclusions(row.string("exclusions")),allowsOfflineContent:row.int("offline_content") != 0,ocrEnabled:row.int("ocr") != 0,fileCount:Int(counts?.int("files") ?? 0),indexedCount:Int(counts?.int("indexed") ?? 0),pendingCount:Int(counts?.int("pending") ?? 0),failedCount:Int(counts?.int("failed") ?? 0),unsupportedCount:Int(counts?.int("unsupported") ?? 0))
+            return SourceRecord(id:row.string("id"),name:row.string("name"),path:row.string("path"),kind:SourceKind(rawValue:row.string("kind")) ?? .local,role:SourceRole(rawValue:row.optionalString("role") ?? "primary") ?? .primary,availability:SourceAvailability(rawValue:row.string("availability")) ?? .offline,lastScan:row.date("last_scan"),lastError:row.optionalString("last_error"),exclusions:decodeExclusions(row.string("exclusions")),allowsOfflineContent:row.int("offline_content") != 0,ocrEnabled:row.int("ocr") != 0,fileCount:Int(counts?.int("files") ?? 0),indexedCount:Int(counts?.int("indexed") ?? 0),pendingCount:Int(counts?.int("pending") ?? 0),failedCount:Int(counts?.int("failed") ?? 0),unsupportedCount:Int(counts?.int("unsupported") ?? 0))
         }
     }
 
@@ -179,7 +180,7 @@ public actor SearchEngine {
 
     public func updateSource(_ source: SourceRecord) throws {
         let previous = try self.source(source.id)
-        try database.execute("UPDATE sources SET name=?,exclusions=?,offline_content=?,ocr=? WHERE id=?",[.text(source.name),.text(encodeExclusions(source.exclusions)),.integer(source.allowsOfflineContent ? 1:0),.integer(source.ocrEnabled ? 1:0),.text(source.id)])
+        try database.execute("UPDATE sources SET name=?,role=?,exclusions=?,offline_content=?,ocr=? WHERE id=?",[.text(source.name),.text(source.role.rawValue),.text(encodeExclusions(source.exclusions)),.integer(source.allowsOfflineContent ? 1:0),.integer(source.ocrEnabled ? 1:0),.text(source.id)])
         if scanExclusions[source.id] != nil {
             scanExclusions[source.id] = source.exclusions
         }
@@ -344,7 +345,7 @@ public actor SearchEngine {
 
     func source(_ id: String) throws -> SourceRecord {
         let row = try rawSource(id)
-        return SourceRecord(id:row.string("id"),name:row.string("name"),path:row.string("path"),kind:SourceKind(rawValue:row.string("kind")) ?? .local,availability:SourceAvailability(rawValue:row.string("availability")) ?? .offline,lastScan:row.date("last_scan"),lastError:row.optionalString("last_error"),exclusions:decodeExclusions(row.string("exclusions")),allowsOfflineContent:row.int("offline_content") != 0,ocrEnabled:row.int("ocr") != 0)
+        return SourceRecord(id:row.string("id"),name:row.string("name"),path:row.string("path"),kind:SourceKind(rawValue:row.string("kind")) ?? .local,role:SourceRole(rawValue:row.optionalString("role") ?? "primary") ?? .primary,availability:SourceAvailability(rawValue:row.string("availability")) ?? .offline,lastScan:row.date("last_scan"),lastError:row.optionalString("last_error"),exclusions:decodeExclusions(row.string("exclusions")),allowsOfflineContent:row.int("offline_content") != 0,ocrEnabled:row.int("ocr") != 0)
     }
 
     func rawSource(_ id: String) throws -> SQLRow {
@@ -400,4 +401,87 @@ public actor SearchEngine {
     }
 
     func cleanOrphans() throws { try database.execute("DELETE FROM contents WHERE NOT EXISTS(SELECT 1 FROM files WHERE files.content_id=contents.id)") }
+
+    /// Performs a read-only duplicate analysis across cataloged sources, deduplicating overlapping
+    /// source paths, respecting backup-role sources, lazily hashing unfingerprinted same-size
+    /// candidates, and probing live macOS APFS clones, hard links, and cloud placeholders.
+    public func inspectDuplicates(
+        options: DuplicateScanOptions = DuplicateScanOptions(),
+        onProgress: (@Sendable (DuplicateScanProgress) async -> Void)? = nil
+    ) async throws -> DuplicateReport {
+        await onProgress?(DuplicateScanProgress(phase: "Loading catalog candidates", completed: 0, total: 1))
+        let allSources = try sources(includeCounts: false)
+
+        let knownRows: [DuplicateCatalogRow] = try database.rows("""
+            SELECT id, source_id, relative_path, name, ext, size, mtime, fingerprint
+            FROM files
+            WHERE size >= ?
+              AND fingerprint IS NOT NULL AND fingerprint <> ''
+              AND fingerprint IN (
+                  SELECT fingerprint FROM files
+                  WHERE size >= ? AND fingerprint IS NOT NULL AND fingerprint <> ''
+                  GROUP BY fingerprint
+                  HAVING COUNT(*) > 1
+              )
+            """, [.integer(options.minimumFileSize), .integer(options.minimumFileSize)]).map(Self.duplicateCatalogRow)
+
+        let candidateRows: [DuplicateCatalogRow]
+        if options.includeUnfingerprintedFiles {
+            candidateRows = try database.rows("""
+                WITH candidate_sizes AS (
+                    SELECT size, COUNT(*) AS cnt,
+                           SUM(CASE WHEN fingerprint IS NULL OR fingerprint = '' THEN 1 ELSE 0 END) AS missing_fp
+                    FROM files
+                    WHERE size >= ?
+                    GROUP BY size
+                    HAVING cnt > 1 AND missing_fp > 0
+                    ORDER BY (cnt - 1) * size DESC
+                    LIMIT ?
+                )
+                SELECT f.id, f.source_id, f.relative_path, f.name, f.ext, f.size, f.mtime, f.fingerprint
+                FROM files f
+                JOIN candidate_sizes cs ON cs.size = f.size
+                ORDER BY f.size DESC
+                """, [.integer(options.minimumFileSize), .integer(Int64(options.maxCandidateSizeBuckets))]).map(Self.duplicateCatalogRow)
+        } else {
+            candidateRows = []
+        }
+
+        // Run canonicalization, file hashing, and APFS/lstat probing off the actor so search stays responsive.
+        let output = try await Task.detached(priority: .userInitiated) {
+            try await DuplicateInspector.analyze(
+                sources: allSources,
+                knownFingerprintRows: knownRows,
+                sizeCandidateRows: candidateRows,
+                options: options,
+                onProgress: onProgress
+            )
+        }.value
+
+        if !output.newFingerprints.isEmpty {
+            try? database.transaction {
+                for item in output.newFingerprints {
+                    try database.execute(
+                        "UPDATE files SET fingerprint=? WHERE id=? AND size=? AND abs(mtime - ?) < 0.001 AND (fingerprint IS NULL OR fingerprint = '')",
+                        [.text(item.fingerprint), .integer(item.fileID), .integer(item.size), .real(item.mtime)]
+                    )
+                }
+            }
+        }
+
+        return output.report
+    }
+
+    private static func duplicateCatalogRow(_ row: SQLRow) -> DuplicateCatalogRow {
+        DuplicateCatalogRow(
+            fileID: row.int("id"),
+            sourceID: row.string("source_id"),
+            relativePath: row.string("relative_path"),
+            name: row.string("name"),
+            ext: row.string("ext"),
+            size: row.int("size"),
+            mtime: row.double("mtime"),
+            fingerprint: row.optionalString("fingerprint")
+        )
+    }
 }
