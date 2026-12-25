@@ -16,7 +16,7 @@ extension SearchResult {
         var result = Self(fileID: Int64(bitPattern: hash | (1 << 63)), sourceID: sourceID, sourceName: sourceName,
                           filename: (path as NSString).lastPathComponent, path: path, fileExtension: "",
                           modifiedAt: .distantPast, availability: availability, score: Double(count),
-                          matchKind: count > 0 ? "Folder · \(count) matching files" : "Folder")
+                          matchKind: count > 0 ? "Folder · \(count) matching \(count == 1 ? "file" : "files")" : "Folder")
         result.isFolder = true
         result.nameMatched = named
         return result
@@ -28,7 +28,12 @@ extension SearchResult {
         if isFolder {
             if !nameMatched { return 5 }
             if exact { return 0 }
-            return filename.lowercased().hasPrefix(term.lowercased()) ? 2 : 4
+            let normalizedTerm = SearchQueryPlan.normalizedPhrase(term)
+            if filename.lowercased().hasPrefix(term.lowercased())
+                || (!normalizedTerm.isEmpty && SearchQueryPlan.normalizedPhrase(filename) == normalizedTerm) {
+                return 2
+            }
+            return 4
         }
         let document = SearchPresentation.isDocument(extension: fileExtension)
         if nameMatched { return exact ? 1 : document ? 3 : 4 }
@@ -37,16 +42,20 @@ extension SearchResult {
 }
 
 extension SearchEngine {
-    /// Lock-free in-memory folder search that never blocks on SQLite or SearchEngine's actor.
+    /// Non-blocking FTS5-backed folder search using pooled read-only WAL connections.
     public nonisolated func searchFoldersFast(_ request: SearchRequest) -> [SearchResult] {
-        hotIndex.searchFolders(request)
+        guard !Task.isCancelled else { return [] }
+        return hotIndex.searchFolders(request)
     }
 
-    /// Search directory names from the hot in-memory metadata index (no unindexed SQL table scan).
+    /// Search directory names via indexed FTS5 folder indexes with query budget enforcement.
     public func searchFolders(_ request: SearchRequest) throws -> [SearchResult] {
         guard request.includesFolders else { return [] }
+        try Task.checkCancellation()
         try syncHotIndexIfNeeded()
-        return hotIndex.searchFolders(request)
+        return try database.withQueryBudget(seconds: 2) {
+            try hotIndex.searchFolders(request, using: database)
+        }
     }
 }
 

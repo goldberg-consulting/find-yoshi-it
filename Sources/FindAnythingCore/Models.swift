@@ -64,6 +64,7 @@ public struct ExtractionResult: Sendable {
 public struct SearchRequest: Sendable {
     public var folderPath: String?
     public var namesOnly = false
+    public var contentOnly = false
     public var query: String
     public var mode: SearchMode
     public var sourceID: String?

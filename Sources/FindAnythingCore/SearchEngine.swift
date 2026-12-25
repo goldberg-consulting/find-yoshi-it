@@ -88,6 +88,37 @@ public actor SearchEngine {
     }
 
     public func sources(includeCounts: Bool = true) throws -> [SourceRecord] {
+        if includeCounts && database.hasStatsCounters {
+            return try database.rows("""
+                SELECT s.*,
+                    COALESCE(st.total,0) AS files,
+                    COALESCE(st.indexed,0) AS indexed,
+                    COALESCE(st.pending,0) AS pending,
+                    COALESCE(st.failed,0) AS failed,
+                    COALESCE(st.unsupported,0) AS unsupported
+                FROM sources s
+                LEFT JOIN source_stats st ON st.source_id=s.id
+                ORDER BY s.name COLLATE NOCASE
+                """).map { row in
+                SourceRecord(
+                    id: row.string("id"),
+                    name: row.string("name"),
+                    path: row.string("path"),
+                    kind: SourceKind(rawValue: row.string("kind")) ?? .local,
+                    availability: SourceAvailability(rawValue: row.string("availability")) ?? .offline,
+                    lastScan: row.date("last_scan"),
+                    lastError: row.optionalString("last_error"),
+                    exclusions: decodeExclusions(row.string("exclusions")),
+                    allowsOfflineContent: row.int("offline_content") != 0,
+                    ocrEnabled: row.int("ocr") != 0,
+                    fileCount: Int(row.int("files")),
+                    indexedCount: Int(row.int("indexed")),
+                    pendingCount: Int(row.int("pending")),
+                    failedCount: Int(row.int("failed")),
+                    unsupportedCount: Int(row.int("unsupported"))
+                )
+            }
+        }
         let counts: [SQLRow] = includeCounts ? try database.rows("""
             SELECT source_id, COUNT(*) AS files,
                 SUM(CASE WHEN status IN ('indexed','partial','needsOCR') THEN 1 ELSE 0 END) AS indexed,
@@ -163,6 +194,7 @@ public actor SearchEngine {
                 cursor = batch.last!.int("id")
             }
             try cleanOrphans()
+            hotIndex.releaseIdleConnections()
             try database.purgeDeletedText()
             try hotIndex.reloadSource(source.id, from: database)
         } else {
@@ -175,6 +207,7 @@ public actor SearchEngine {
             try database.execute("DELETE FROM sources WHERE id=?",[.text(id)])
             try cleanOrphans()
         }
+        hotIndex.releaseIdleConnections()
         try database.purgeDeletedText()
         hotIndex.removeSource(id, dataVersion: try? database.dataVersion())
     }
@@ -231,7 +264,17 @@ public actor SearchEngine {
     }
 
     public func statistics() throws -> IndexStatistics {
-        let count = try database.rows("SELECT (SELECT COUNT(*) FROM files) AS files,(SELECT COUNT(*) FROM passages) AS passages,(SELECT COUNT(*) FROM vectors WHERE model=?) AS vectors",[.text(encoder.modelID)]).first!
+        let count: SQLRow
+        if database.hasStatsCounters {
+            count = try database.rows("""
+                SELECT
+                    COALESCE((SELECT SUM(total) FROM source_stats), 0) AS files,
+                    COALESCE((SELECT count FROM table_stats WHERE name='passages'), 0) AS passages,
+                    COALESCE((SELECT count FROM vector_model_stats WHERE model=?), 0) AS vectors
+                """, [.text(encoder.modelID)]).first!
+        } else {
+            count = try database.rows("SELECT (SELECT COUNT(*) FROM files) AS files,(SELECT COUNT(*) FROM passages) AS passages,(SELECT COUNT(*) FROM vectors WHERE model=?) AS vectors", [.text(encoder.modelID)]).first!
+        }
         var bytes: Int64 = 0
         for path in [databaseURL.path,databaseURL.path+"-wal",databaseURL.path+"-shm"] { bytes += ((try? FileManager.default.attributesOfItem(atPath:path)[.size]) as? NSNumber)?.int64Value ?? 0 }
         return IndexStatistics(files:Int(count.int("files")),passages:Int(count.int("passages")),vectors:Int(count.int("vectors")),databaseBytes:bytes,semanticAvailable:encoder.isAvailable,modelDescription:encoder.modelDescription)
@@ -288,6 +331,7 @@ public actor SearchEngine {
             try database.execute("UPDATE sources SET last_error='Access denied. Cached content has been removed.' WHERE id=?",[.text(id)])
             try cleanOrphans()
         }
+        hotIndex.releaseIdleConnections()
         try database.purgeDeletedText()
         try hotIndex.reloadSource(id, from: database)
     }

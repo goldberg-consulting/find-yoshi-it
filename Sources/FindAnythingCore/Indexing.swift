@@ -65,6 +65,7 @@ private enum IndexingWorkers {
         _ directories: [(relative: String, url: URL)],
         root: URL,
         matcher: ExclusionMatcher,
+        noIndexCache: NoIndexDirectoryCache,
         concurrency: Int
     ) async throws -> [DirectoryListResult] {
         guard !directories.isEmpty else { return [] }
@@ -72,7 +73,13 @@ private enum IndexingWorkers {
             let item = directories[0]
             let worker = Task.detached(priority: .utility) { () -> DirectoryListResult in
                 do {
-                    let entries = try LocalFiles.listRespectingNoIndex(item.url, root: root, excluding: matcher, relativePrefix: item.relative)
+                    let entries = try LocalFiles.listRespectingNoIndex(
+                        item.url,
+                        root: root,
+                        excluding: matcher,
+                        relativePrefix: item.relative,
+                        noIndexCache: noIndexCache
+                    )
                     return DirectoryListResult(relative: item.relative, url: item.url, outcome: .success(entries))
                 } catch {
                     return DirectoryListResult(relative: item.relative, url: item.url, outcome: .failure(error))
@@ -91,7 +98,13 @@ private enum IndexingWorkers {
                 group.addTask {
                     try Task.checkCancellation()
                     do {
-                        let entries = try LocalFiles.listRespectingNoIndex(item.url, root: root, excluding: matcher, relativePrefix: item.relative)
+                        let entries = try LocalFiles.listRespectingNoIndex(
+                            item.url,
+                            root: root,
+                            excluding: matcher,
+                            relativePrefix: item.relative,
+                            noIndexCache: noIndexCache
+                        )
                         return (index, DirectoryListResult(relative: item.relative, url: item.url, outcome: .success(entries)))
                     } catch is CancellationError {
                         throw CancellationError()
@@ -381,16 +394,27 @@ extension SearchEngine {
             try database.execute("UPDATE sources SET availability='scanning',last_error=NULL WHERE id=?", [.text(sourceID)])
             if !continuing {
                 try database.execute("DELETE FROM scan_directories WHERE source_id=?", [.text(sourceID)])
-                for scope in scopes {
+                for scope in scopes where !IgnoreRules.isSkippedSystemPath(scope) {
                     try database.execute("INSERT INTO scan_directories(source_id,relative_path) VALUES(?,?)", [.text(sourceID), .text(scope)])
                 }
                 try database.execute("UPDATE sources SET scan_scopes=?,scan_generation=?,scan_incomplete=0 WHERE id=?", [scopes == [""] ? .null : .text("scoped"), .text(generation), .text(sourceID)])
+            } else {
+                // Prune any virtual system directories (e.g. .nofollow/...) left behind in a resumed frontier.
+                try database.execute("""
+                    DELETE FROM scan_directories
+                    WHERE source_id=? AND done=0 AND (
+                        relative_path IN ('.nofollow','.resolve','.vol')
+                        OR relative_path LIKE '.nofollow/%' OR relative_path LIKE '%/.nofollow/%' OR relative_path LIKE '%/.nofollow'
+                        OR relative_path LIKE '.resolve/%' OR relative_path LIKE '%/.resolve/%' OR relative_path LIKE '%/.resolve'
+                        OR relative_path LIKE '.vol/%' OR relative_path LIKE '%/.vol/%' OR relative_path LIKE '%/.vol'
+                    )
+                    """, [.text(sourceID)])
             }
         }
         try syncHotSource(sourceID)
 
         let skippedBundleExtensions: Set<String> = ["app", "framework", "bundle", "xpc", "appex"]
-        let skippedSystemPaths: Set<String> = ["/.nofollow", "/.resolve", "/.vol"]
+        let noIndexCache = NoIndexDirectoryCache()
 
         // Phase 1: Batched parallel directory discovery with a single SQLite commit per batch.
         while true {
@@ -400,11 +424,25 @@ extension SearchEngine {
 
             let exclusions = try cachedExclusions(sourceID)
             let matcher = ExclusionMatcher(patterns: exclusions)
-            let dirItems = batchDirs.map { relative in
-                (relative: relative, url: relative.isEmpty ? root : root.appendingPathComponent(relative, isDirectory: true))
+            var skippedSystemDirs: [String] = []
+            var dirItems: [(relative: String, url: URL)] = []
+            dirItems.reserveCapacity(batchDirs.count)
+            for relative in batchDirs {
+                let url = relative.isEmpty ? root : root.appendingPathComponent(relative, isDirectory: true)
+                if IgnoreRules.isSkippedSystemPath(relative) || IgnoreRules.isSkippedSystemPath(url.path) {
+                    skippedSystemDirs.append(relative)
+                } else {
+                    dirItems.append((relative: relative, url: url))
+                }
             }
 
-            let listed = try await IndexingWorkers.listBatch(dirItems, root: root, matcher: matcher, concurrency: listConcurrency)
+            let listed = try await IndexingWorkers.listBatch(
+                dirItems,
+                root: root,
+                matcher: matcher,
+                noIndexCache: noIndexCache,
+                concurrency: listConcurrency
+            )
             try checkScan(sourceID)
 
             // Re-read exclusions in case settings changed while off-actor listing ran.
@@ -414,7 +452,7 @@ extension SearchEngine {
             var foldersToUpsert: [(relative: String, name: String)] = []
             var subdirsToQueue: [String] = []
             var filesToObserve: [PreparedFileEntry] = []
-            var completedDirs: [String] = []
+            var completedDirs: [String] = skippedSystemDirs
             var failedDirs: [(relative: String, error: Error)] = []
 
             for item in listed {
@@ -434,13 +472,15 @@ extension SearchEngine {
                     for entry in entries {
                         let name = entry.url.lastPathComponent
                         let path = item.relative.isEmpty ? name : item.relative + "/" + name
-                        guard !entry.isSymlink, !currentMatcher.matchesChild(name: name, relativePath: path) else { continue }
+                        guard !entry.isSymlink,
+                              !IgnoreRules.isSkippedSystemPath(path),
+                              !IgnoreRules.isSkippedSystemPath(entry.url.path),
+                              !currentMatcher.matchesChild(name: name, relativePath: path) else { continue }
                         // Never index the app's own database, WAL or caches when its parent is selected.
                         if entry.url.path == indexRoot || entry.url.path.hasPrefix(indexRoot + "/") { continue }
                         if entry.isDirectory {
                             let ext = entry.url.pathExtension.lowercased()
-                            guard !skippedBundleExtensions.contains(ext),
-                                  !skippedSystemPaths.contains(entry.url.path) else { continue }
+                            guard !skippedBundleExtensions.contains(ext) else { continue }
                             subdirsToQueue.append(path)
                         } else if entry.isRegular {
                             filesToObserve.append(PreparedFileEntry(relative: path, url: entry.url, stamp: entry.stamp))
@@ -493,11 +533,8 @@ extension SearchEngine {
             // Commit folders, new subdirectories, observed files, and done=1 marks in batched transactions (<= 1,000 files per commit).
             let chunkSize = 1000
             let totalFileChunks = max(1, (filesToObserve.count + chunkSize - 1) / chunkSize)
-            var discoveredHotFiles: [HotFileEntry] = []
-            discoveredHotFiles.reserveCapacity(filesToObserve.count)
-            let discoveredHotFolders = foldersToUpsert.map {
-                HotFolderEntry(sourceID: sourceID, relativePath: $0.relative, name: $0.name)
-            }
+            var discoveredFileIDs: [Int64] = []
+            discoveredFileIDs.reserveCapacity(filesToObserve.count)
 
             for chunkIndex in 0..<totalFileChunks {
                 try checkScan(sourceID)
@@ -522,7 +559,7 @@ extension SearchEngine {
                     if start < end {
                         for item in filesToObserve[start..<end] {
                             do {
-                                let hotEntry = try observeInTransaction(
+                                let fileID = try observeInTransaction(
                                     item.url,
                                     stamp: item.stamp,
                                     relative: item.relative,
@@ -531,7 +568,7 @@ extension SearchEngine {
                                     verifyAll: verifyAll,
                                     existing: existingByPath[item.relative]
                                 )
-                                discoveredHotFiles.append(hotEntry)
+                                discoveredFileIDs.append(fileID)
                                 discovered += 1
                             } catch {
                                 complete = false
@@ -549,12 +586,7 @@ extension SearchEngine {
                 }
             }
 
-            hotIndex.upsertDiscoveredBatch(
-                sourceID: sourceID,
-                files: discoveredHotFiles,
-                folders: discoveredHotFolders,
-                dataVersion: try? database.dataVersion()
-            )
+            hotIndex.refreshCounts(for: sourceID, from: database, clearedRevokedIDs: discoveredFileIDs)
 
             let reportedPath = batchDirs.first ?? ""
             await progress(IndexProgress(sourceID: sourceID, phase: "Discovering files", discovered: discovered, processed: 0, currentPath: reportedPath))
@@ -674,7 +706,7 @@ extension SearchEngine {
         generation: String,
         verifyAll: Bool,
         existing: ExistingFileInfo?
-    ) throws -> HotFileEntry {
+    ) throws -> Int64 {
         let stamp = try cachedStamp ?? FileStamp.read(url)
         let mtime = stamp.modified.timeIntervalSince1970
         let ctime = stamp.changed.timeIntervalSince1970
@@ -692,19 +724,7 @@ extension SearchEngine {
             if existing.status == "needsOCR" {
                 try database.execute("INSERT OR IGNORE INTO jobs(file_id,phase) VALUES(?,'ocr')", [.integer(existing.id)])
             }
-            return HotFileEntry(
-                fileID: existing.id,
-                sourceID: sourceID,
-                relativePath: relative,
-                name: name,
-                ext: ext,
-                isDocument: isDocument,
-                mtime: mtime,
-                indexedAt: existing.indexedAt,
-                indexedMtime: existing.indexedMtime,
-                status: ContentStatus(rawValue: existing.status) ?? .queued,
-                detail: existing.detail
-            )
+            return existing.id
         }
 
         let initialStatus = supported ? "queued" : "unsupported"
@@ -718,13 +738,9 @@ extension SearchEngine {
                 initialDetail.map(SQLValue.text) ?? .null
             ])
         let fileID = existing?.id ?? database.lastID
-        var finalStatus = ContentStatus(rawValue: existing?.status ?? initialStatus) ?? .queued
-        var finalDetail = existing?.detail ?? initialDetail
         if supported && (changed || verifyAll || needsRetry || versionChanged) {
             if changed || verifyAll || existing?.status == "unsupported" {
                 try database.execute("UPDATE files SET status='queued',detail=NULL WHERE id=?", [.integer(fileID)])
-                finalStatus = .queued
-                finalDetail = nil
             }
             try database.execute(
                 "INSERT INTO jobs(file_id,phase) VALUES(?,'text') ON CONFLICT(file_id) DO UPDATE SET phase=CASE WHEN ?=1 THEN 'text' ELSE jobs.phase END,retry_at=CASE WHEN ?=1 THEN 0 ELSE jobs.retry_at END",
@@ -734,19 +750,7 @@ extension SearchEngine {
             try database.execute("INSERT OR IGNORE INTO jobs(file_id,phase) VALUES(?,'ocr')", [.integer(fileID)])
         }
 
-        return HotFileEntry(
-            fileID: fileID,
-            sourceID: sourceID,
-            relativePath: relative,
-            name: name,
-            ext: ext,
-            isDocument: isDocument,
-            mtime: mtime,
-            indexedAt: existing?.indexedAt,
-            indexedMtime: existing?.indexedMtime,
-            status: finalStatus,
-            detail: finalDetail
-        )
+        return fileID
     }
 
     private func processBatch(_ rows: [SQLRow], root: URL, sourceID: String, ocr: Bool, concurrency: Int) async throws -> Int {
@@ -783,6 +787,7 @@ extension SearchEngine {
                 }
             }
             for id in excludedIDs { hotIndex.markFileDenied(id) }
+            hotIndex.refreshCounts(for: sourceID, from: database)
         }
         guard !jobs.isEmpty else { return rows.count }
 
@@ -968,6 +973,7 @@ extension SearchEngine {
         }
 
         hotIndex.updateFileStatuses(sourceID: sourceID, updates: hotUpdates, dataVersion: try? database.dataVersion())
+        hotIndex.refreshCounts(for: sourceID, from: database)
 
         for deniedID in permissionDeniedIDs {
             try revokeFile(deniedID)
@@ -1025,8 +1031,10 @@ extension SearchEngine {
             try database.execute("DELETE FROM jobs WHERE file_id=?", [.integer(fileID)])
             try cleanOrphans()
         }
+        hotIndex.releaseIdleConnections()
         try database.purgeDeletedText()
         hotIndex.markFileDenied(fileID, dataVersion: try? database.dataVersion())
+        hotIndex.reloadCounts(from: database)
     }
 
     private func revokeScope(_ sourceID: String, relative: String) throws {
@@ -1036,6 +1044,7 @@ extension SearchEngine {
             try database.execute("DELETE FROM jobs WHERE file_id IN (SELECT id FROM files WHERE source_id=? AND status='denied')", [.text(sourceID)])
             try cleanOrphans()
         }
+        hotIndex.releaseIdleConnections()
         try database.purgeDeletedText()
         try hotIndex.reloadSource(sourceID, from: database)
     }

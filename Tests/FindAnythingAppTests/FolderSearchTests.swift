@@ -94,4 +94,92 @@ final class FolderSearchTests: XCTestCase {
         XCTAssertTrue(window.handleFolderKey(try event(36, .command)))
         XCTAssertEqual(reveals, 1)
     }
+
+    @MainActor
+    func testContainingFolderSynthesisSurfacesQueryMatchingFoldersWithOneOrTwoFiles() async throws {
+        var nasCV1 = SearchResult(
+            fileID: 1, sourceID: "nas", sourceName: "Personal-Drive",
+            filename: "20250201 - Goldberg CV.pdf",
+            path: "/Volumes/Personal-Drive/Eli's Drive/CVs/20250201 - Goldberg CV.pdf",
+            fileExtension: "pdf", modifiedAt: Date(), score: 0.20, matchKind: "Filename match"
+        )
+        nasCV1.nameMatched = true
+        var nasCV2 = SearchResult(
+            fileID: 2, sourceID: "nas", sourceName: "Personal-Drive",
+            filename: "20250201 - Goldberg CV.docx",
+            path: "/Volumes/Personal-Drive/Eli's Drive/CVs/20250201 - Goldberg CV.docx",
+            fileExtension: "docx", modifiedAt: Date(), score: 0.19, matchKind: "Filename match"
+        )
+        nasCV2.nameMatched = true
+        var localCV1 = SearchResult(
+            fileID: 3, sourceID: "local", sourceName: "Home",
+            filename: "eli-goldberg-cv.pdf",
+            path: "/Users/elisgoldberg/goldberg-cv/eli-goldberg-cv.pdf",
+            fileExtension: "pdf", modifiedAt: Date(), score: 0.21, matchKind: "Filename match"
+        )
+        localCV1.nameMatched = true
+        var localCV2 = SearchResult(
+            fileID: 4, sourceID: "local", sourceName: "Home",
+            filename: "eli-goldberg-cv.md",
+            path: "/Users/elisgoldberg/goldberg-cv/eli-goldberg-cv.md",
+            fileExtension: "md", modifiedAt: Date(), score: 0.205, matchKind: "Filename match"
+        )
+        localCV2.nameMatched = true
+        var desktopCV = SearchResult(
+            fileID: 5, sourceID: "desktop", sourceName: "Desktop",
+            filename: "eli-goldberg-cv.pdf",
+            path: "/Users/elisgoldberg/Desktop/Hiring Background/eli-goldberg-cv.pdf",
+            fileExtension: "pdf", modifiedAt: Date(), score: 0.22, matchKind: "Filename match"
+        )
+        desktopCV.nameMatched = true
+
+        let directFolder = SearchResult.folder(
+            path: "/Users/elisgoldberg/goldberg-cv",
+            sourceID: "local",
+            sourceName: "Home",
+            availability: .online,
+            named: true
+        )
+
+        let pipeline = FileSearchPipeline(
+            names: { _ in [nasCV1, nasCV2, localCV1, localCV2, desktopCV] },
+            content: { _ in [] },
+            metadata: { _ in [] },
+            folders: { _ in [directFolder] }
+        )
+
+        let results = try await pipeline.search(SearchRequest(query: "goldberg cv", mode: .names))
+        let folderByPath = Dictionary(uniqueKeysWithValues: results.filter(\.isFolder).map { ($0.path, $0) })
+
+        let cvsFolder = try XCTUnwrap(folderByPath["/Volumes/Personal-Drive/Eli's Drive/CVs"], "Expected Eli's Drive/CVs to surface with 2 matching files")
+        XCTAssertEqual(cvsFolder.matchKind, "Folder · 2 matching files")
+        XCTAssertTrue(cvsFolder.nameMatched)
+
+        let goldbergCVFolder = try XCTUnwrap(folderByPath["/Users/elisgoldberg/goldberg-cv"], "Expected goldberg-cv to surface with child count")
+        XCTAssertEqual(goldbergCVFolder.matchKind, "Folder · 2 matching files")
+        XCTAssertTrue(goldbergCVFolder.nameMatched)
+
+        XCTAssertNil(folderByPath["/Users/elisgoldberg/Desktop/Hiring Background"], "Single-file folder whose own name does not match query tokens must not be synthesized")
+    }
+
+    @MainActor
+    func testFileSearchPipelineAvoidsDuplicateFilenameScanOnContentChannel() async throws {
+        var sawNamesOnly = false
+        var sawContentOnly = false
+        let item = SearchResult(fileID: 1, sourceID: "s", sourceName: "Docs", filename: "eli-goldberg-cv.pdf", path: "/docs/eli-goldberg-cv.pdf", fileExtension: "pdf", modifiedAt: Date())
+        let pipeline = FileSearchPipeline(
+            names: { req in
+                await MainActor.run { sawNamesOnly = req.namesOnly && !req.contentOnly }
+                return [item]
+            },
+            content: { req in
+                await MainActor.run { sawContentOnly = req.contentOnly && !req.namesOnly }
+                return []
+            },
+            metadata: { _ in [] }
+        )
+        _ = try await pipeline.search(SearchRequest(query: "goldberg cv", mode: .names))
+        XCTAssertTrue(sawNamesOnly)
+        XCTAssertTrue(sawContentOnly)
+    }
 }

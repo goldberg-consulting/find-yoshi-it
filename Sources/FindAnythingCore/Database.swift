@@ -28,6 +28,8 @@ final class Database {
     private let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
     private var statementCache: [String: OpaquePointer] = [:]
     private let maxCachedStatements = 256
+    private var cachedHasStatsCounters: Bool?
+    private var cachedHasFolderFTS: Bool?
 
     init(url: URL, readOnly: Bool = false) throws {
         self.url = url
@@ -124,6 +126,24 @@ final class Database {
                 PRIMARY KEY(bucket,passage_id)
             ) WITHOUT ROWID;
             CREATE INDEX IF NOT EXISTS vector_buckets_passage ON vector_buckets(passage_id);
+            CREATE TABLE IF NOT EXISTS source_stats(
+                source_id TEXT PRIMARY KEY REFERENCES sources(id) ON DELETE CASCADE,
+                total INTEGER NOT NULL DEFAULT 0,
+                indexed INTEGER NOT NULL DEFAULT 0,
+                pending INTEGER NOT NULL DEFAULT 0,
+                failed INTEGER NOT NULL DEFAULT 0,
+                unsupported INTEGER NOT NULL DEFAULT 0,
+                denied INTEGER NOT NULL DEFAULT 0,
+                folders INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS table_stats(
+                name TEXT PRIMARY KEY,
+                count INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS vector_model_stats(
+                model TEXT PRIMARY KEY,
+                count INTEGER NOT NULL DEFAULT 0
+            );
             PRAGMA user_version=1;
             """)
         try execute("UPDATE sources SET availability=CASE WHEN paused=1 THEN 'paused' ELSE 'offline' END WHERE availability='scanning'")
@@ -186,6 +206,8 @@ final class Database {
                 try execute("INSERT INTO settings(key,value) VALUES('filename-grams-v1','1')")
             }
         }
+        try migrateFolderFTSIfNeeded()
+        try migrateStatsCountersIfNeeded()
         try migrateFTSPorterIfNeeded()
         try enableFTSSecureDeletion()
     }
@@ -193,6 +215,186 @@ final class Database {
     deinit {
         clearStatementCache()
         sqlite3_close(handle)
+    }
+
+    var hasStatsCounters: Bool {
+        if let cached = cachedHasStatsCounters { return cached }
+        let present = (try? !rows("SELECT key FROM settings WHERE key='stats-counters-v1'").isEmpty) ?? false
+        cachedHasStatsCounters = present
+        return present
+    }
+
+    var hasFolderFTS: Bool {
+        if let cached = cachedHasFolderFTS { return cached }
+        let present = (try? !rows("SELECT key FROM settings WHERE key='folder-fts-v1'").isEmpty) ?? false
+        cachedHasFolderFTS = present
+        return present
+    }
+
+    private func migrateFolderFTSIfNeeded() throws {
+        try executeScript("""
+            CREATE VIRTUAL TABLE IF NOT EXISTS folder_fts USING fts5(name,relative_path,content='folders',content_rowid='rowid',tokenize='porter unicode61 remove_diacritics 2');
+            CREATE TRIGGER IF NOT EXISTS folders_insert AFTER INSERT ON folders BEGIN
+                INSERT INTO folder_fts(rowid,name,relative_path) VALUES(new.rowid,new.name,new.relative_path);
+            END;
+            CREATE TRIGGER IF NOT EXISTS folders_delete AFTER DELETE ON folders BEGIN
+                INSERT INTO folder_fts(folder_fts,rowid,name,relative_path) VALUES('delete',old.rowid,old.name,old.relative_path);
+            END;
+            CREATE TRIGGER IF NOT EXISTS folders_update AFTER UPDATE OF name,relative_path ON folders WHEN old.name<>new.name OR old.relative_path<>new.relative_path BEGIN
+                INSERT INTO folder_fts(folder_fts,rowid,name,relative_path) VALUES('delete',old.rowid,old.name,old.relative_path);
+                INSERT INTO folder_fts(rowid,name,relative_path) VALUES(new.rowid,new.name,new.relative_path);
+            END;
+            CREATE VIRTUAL TABLE IF NOT EXISTS folder_name_grams USING fts5(name,content='folders',content_rowid='rowid',tokenize='trigram');
+            CREATE TRIGGER IF NOT EXISTS folders_grams_insert AFTER INSERT ON folders BEGIN
+                INSERT INTO folder_name_grams(rowid,name) VALUES(new.rowid,new.name);
+            END;
+            CREATE TRIGGER IF NOT EXISTS folders_grams_delete AFTER DELETE ON folders BEGIN
+                INSERT INTO folder_name_grams(folder_name_grams,rowid,name) VALUES('delete',old.rowid,old.name);
+            END;
+            CREATE TRIGGER IF NOT EXISTS folders_grams_update AFTER UPDATE OF name ON folders WHEN old.name<>new.name BEGIN
+                INSERT INTO folder_name_grams(folder_name_grams,rowid,name) VALUES('delete',old.rowid,old.name);
+                INSERT INTO folder_name_grams(rowid,name) VALUES(new.rowid,new.name);
+            END;
+            """)
+        if try rows("SELECT key FROM settings WHERE key='folder-fts-v1'").isEmpty {
+            try transaction {
+                try execute("INSERT INTO folder_fts(folder_fts) VALUES('rebuild')")
+                try execute("INSERT INTO folder_name_grams(folder_name_grams) VALUES('rebuild')")
+                try execute("INSERT OR REPLACE INTO settings(key,value) VALUES('folder-fts-v1','1')")
+            }
+        }
+        cachedHasFolderFTS = true
+    }
+
+    private func migrateStatsCountersIfNeeded() throws {
+        try executeScript("""
+            CREATE TRIGGER IF NOT EXISTS files_stats_insert AFTER INSERT ON files BEGIN
+                INSERT INTO source_stats(source_id,total,indexed,pending,failed,unsupported,denied,folders)
+                VALUES(
+                    new.source_id, 1,
+                    CASE WHEN new.status IN ('indexed','partial','needsOCR') THEN 1 ELSE 0 END,
+                    CASE WHEN new.status IN ('queued','needsOCR') THEN 1 ELSE 0 END,
+                    CASE WHEN new.status IN ('failed','locked','denied','partial') THEN 1 ELSE 0 END,
+                    CASE WHEN new.status='unsupported' THEN 1 ELSE 0 END,
+                    CASE WHEN new.status='denied' THEN 1 ELSE 0 END,
+                    0
+                )
+                ON CONFLICT(source_id) DO UPDATE SET
+                    total=total+1,
+                    indexed=indexed+excluded.indexed,
+                    pending=pending+excluded.pending,
+                    failed=failed+excluded.failed,
+                    unsupported=unsupported+excluded.unsupported,
+                    denied=denied+excluded.denied;
+            END;
+            CREATE TRIGGER IF NOT EXISTS files_stats_delete AFTER DELETE ON files BEGIN
+                UPDATE source_stats SET
+                    total=MAX(0,total-1),
+                    indexed=MAX(0,indexed-CASE WHEN old.status IN ('indexed','partial','needsOCR') THEN 1 ELSE 0 END),
+                    pending=MAX(0,pending-CASE WHEN old.status IN ('queued','needsOCR') THEN 1 ELSE 0 END),
+                    failed=MAX(0,failed-CASE WHEN old.status IN ('failed','locked','denied','partial') THEN 1 ELSE 0 END),
+                    unsupported=MAX(0,unsupported-CASE WHEN old.status='unsupported' THEN 1 ELSE 0 END),
+                    denied=MAX(0,denied-CASE WHEN old.status='denied' THEN 1 ELSE 0 END)
+                WHERE source_id=old.source_id;
+            END;
+            CREATE TRIGGER IF NOT EXISTS files_stats_update AFTER UPDATE OF source_id,status ON files
+            WHEN old.source_id<>new.source_id OR old.status<>new.status BEGIN
+                UPDATE source_stats SET
+                    total=MAX(0,total-1),
+                    indexed=MAX(0,indexed-CASE WHEN old.status IN ('indexed','partial','needsOCR') THEN 1 ELSE 0 END),
+                    pending=MAX(0,pending-CASE WHEN old.status IN ('queued','needsOCR') THEN 1 ELSE 0 END),
+                    failed=MAX(0,failed-CASE WHEN old.status IN ('failed','locked','denied','partial') THEN 1 ELSE 0 END),
+                    unsupported=MAX(0,unsupported-CASE WHEN old.status='unsupported' THEN 1 ELSE 0 END),
+                    denied=MAX(0,denied-CASE WHEN old.status='denied' THEN 1 ELSE 0 END)
+                WHERE source_id=old.source_id;
+                INSERT INTO source_stats(source_id,total,indexed,pending,failed,unsupported,denied,folders)
+                VALUES(
+                    new.source_id, 1,
+                    CASE WHEN new.status IN ('indexed','partial','needsOCR') THEN 1 ELSE 0 END,
+                    CASE WHEN new.status IN ('queued','needsOCR') THEN 1 ELSE 0 END,
+                    CASE WHEN new.status IN ('failed','locked','denied','partial') THEN 1 ELSE 0 END,
+                    CASE WHEN new.status='unsupported' THEN 1 ELSE 0 END,
+                    CASE WHEN new.status='denied' THEN 1 ELSE 0 END,
+                    0
+                )
+                ON CONFLICT(source_id) DO UPDATE SET
+                    total=total+1,
+                    indexed=indexed+excluded.indexed,
+                    pending=pending+excluded.pending,
+                    failed=failed+excluded.failed,
+                    unsupported=unsupported+excluded.unsupported,
+                    denied=denied+excluded.denied;
+            END;
+            CREATE TRIGGER IF NOT EXISTS folders_stats_insert AFTER INSERT ON folders BEGIN
+                INSERT INTO source_stats(source_id,folders) VALUES(new.source_id,1)
+                ON CONFLICT(source_id) DO UPDATE SET folders=folders+1;
+            END;
+            CREATE TRIGGER IF NOT EXISTS folders_stats_delete AFTER DELETE ON folders BEGIN
+                UPDATE source_stats SET folders=MAX(0,folders-1) WHERE source_id=old.source_id;
+            END;
+            CREATE TRIGGER IF NOT EXISTS folders_stats_update AFTER UPDATE OF source_id ON folders
+            WHEN old.source_id<>new.source_id BEGIN
+                UPDATE source_stats SET folders=MAX(0,folders-1) WHERE source_id=old.source_id;
+                INSERT INTO source_stats(source_id,folders) VALUES(new.source_id,1)
+                ON CONFLICT(source_id) DO UPDATE SET folders=folders+1;
+            END;
+            CREATE TRIGGER IF NOT EXISTS passages_stats_insert AFTER INSERT ON passages BEGIN
+                INSERT INTO table_stats(name,count) VALUES('passages',1)
+                ON CONFLICT(name) DO UPDATE SET count=count+1;
+            END;
+            CREATE TRIGGER IF NOT EXISTS passages_stats_delete AFTER DELETE ON passages BEGIN
+                UPDATE table_stats SET count=MAX(0,count-1) WHERE name='passages';
+            END;
+            CREATE TRIGGER IF NOT EXISTS vectors_stats_insert AFTER INSERT ON vectors BEGIN
+                INSERT INTO vector_model_stats(model,count) VALUES(new.model,1)
+                ON CONFLICT(model) DO UPDATE SET count=count+1;
+            END;
+            CREATE TRIGGER IF NOT EXISTS vectors_stats_delete AFTER DELETE ON vectors BEGIN
+                UPDATE vector_model_stats SET count=MAX(0,count-1) WHERE model=old.model;
+            END;
+            CREATE TRIGGER IF NOT EXISTS vectors_stats_update AFTER UPDATE OF model ON vectors
+            WHEN old.model<>new.model BEGIN
+                UPDATE vector_model_stats SET count=MAX(0,count-1) WHERE model=old.model;
+                INSERT INTO vector_model_stats(model,count) VALUES(new.model,1)
+                ON CONFLICT(model) DO UPDATE SET count=count+1;
+            END;
+            """)
+        if try rows("SELECT key FROM settings WHERE key='stats-counters-v1'").isEmpty {
+            try transaction {
+                try execute("DELETE FROM source_stats")
+                try execute("""
+                    INSERT INTO source_stats(source_id,total,indexed,pending,failed,unsupported,denied,folders)
+                    SELECT
+                        s.id,
+                        COALESCE(f.total,0),
+                        COALESCE(f.indexed,0),
+                        COALESCE(f.pending,0),
+                        COALESCE(f.failed,0),
+                        COALESCE(f.unsupported,0),
+                        COALESCE(f.denied,0),
+                        COALESCE(d.folders,0)
+                    FROM sources s
+                    LEFT JOIN (
+                        SELECT source_id,
+                            COUNT(*) AS total,
+                            SUM(CASE WHEN status IN ('indexed','partial','needsOCR') THEN 1 ELSE 0 END) AS indexed,
+                            SUM(CASE WHEN status IN ('queued','needsOCR') THEN 1 ELSE 0 END) AS pending,
+                            SUM(CASE WHEN status IN ('failed','locked','denied','partial') THEN 1 ELSE 0 END) AS failed,
+                            SUM(CASE WHEN status='unsupported' THEN 1 ELSE 0 END) AS unsupported,
+                            SUM(CASE WHEN status='denied' THEN 1 ELSE 0 END) AS denied
+                        FROM files GROUP BY source_id
+                    ) f ON f.source_id=s.id
+                    LEFT JOIN (
+                        SELECT source_id, COUNT(*) AS folders FROM folders GROUP BY source_id
+                    ) d ON d.source_id=s.id
+                    """)
+                try execute("INSERT OR REPLACE INTO table_stats(name,count) VALUES('passages',(SELECT COUNT(*) FROM passages))")
+                try execute("DELETE FROM vector_model_stats")
+                try execute("INSERT INTO vector_model_stats(model,count) SELECT model, COUNT(*) FROM vectors GROUP BY model")
+                try execute("INSERT OR REPLACE INTO settings(key,value) VALUES('stats-counters-v1','1')")
+            }
+        }
+        cachedHasStatsCounters = true
     }
 
     private func migrateFTSPorterIfNeeded() throws {
@@ -279,6 +481,10 @@ final class Database {
             try execute("INSERT INTO passage_fts(passage_fts) VALUES('optimize')")
             try execute("INSERT INTO file_fts(file_fts) VALUES('optimize')")
             try execute("INSERT INTO file_name_grams(file_name_grams) VALUES('optimize')")
+            if hasFolderFTS {
+                try execute("INSERT INTO folder_fts(folder_fts) VALUES('optimize')")
+                try execute("INSERT INTO folder_name_grams(folder_name_grams) VALUES('optimize')")
+            }
         }
         let checkpoint = try rows("PRAGMA wal_checkpoint(TRUNCATE)").first
         guard checkpoint?.int("busy") == 0 else {
@@ -290,7 +496,9 @@ final class Database {
         for sql in [
             "INSERT INTO passage_fts(passage_fts,rank) VALUES('secure-delete',1)",
             "INSERT INTO file_fts(file_fts,rank) VALUES('secure-delete',1)",
-            "INSERT INTO file_name_grams(file_name_grams,rank) VALUES('secure-delete',1)"
+            "INSERT INTO file_name_grams(file_name_grams,rank) VALUES('secure-delete',1)",
+            "INSERT INTO folder_fts(folder_fts,rank) VALUES('secure-delete',1)",
+            "INSERT INTO folder_name_grams(folder_name_grams,rank) VALUES('secure-delete',1)"
         ] {
             let statement = try prepare(sql, [])
             let code = sqlite3_step(statement)
@@ -317,7 +525,7 @@ final class Database {
         var result: [SQLRow] = []
         defer {
             if profiling {
-                let stage = sql.contains("vector_buckets") ? "vector buckets" : sql.contains("FROM vectors") ? "vector eligibility" : sql.contains("passage_fts") ? "content FTS" : sql.contains("file_name_grams") ? "filename trigram" : sql.contains("file_fts") ? "filename FTS" : sql.contains("instr(lower(f.name)") ? "filename substring" : "result hydration"
+                let stage = sql.contains("vector_buckets") ? "vector buckets" : sql.contains("FROM vectors") ? "vector eligibility" : sql.contains("passage_fts") ? "content FTS" : sql.contains("folder_name_grams") ? "folder trigram" : sql.contains("folder_fts") ? "folder FTS" : sql.contains("file_name_grams") ? "filename trigram" : sql.contains("file_fts") ? "filename FTS" : sql.contains("instr(lower(f.name)") ? "filename substring" : "result hydration"
                 queryTimings.append(QueryTiming(stage: stage, milliseconds: Date().timeIntervalSince(started) * 1000, rows: result.count))
             }
         }
