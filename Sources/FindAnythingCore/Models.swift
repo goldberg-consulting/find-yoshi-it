@@ -5,13 +5,69 @@ public enum SourceAvailability: String, Codable, Sendable { case online, offline
 public enum ContentStatus: String, Codable, Sendable { case queued, indexed, needsOCR, unsupported, locked, failed, partial, denied }
 public enum SearchMode: String, Codable, Sendable, CaseIterable { case names, hybrid, exact, semantic }
 
+/// Toggleable per-source exclusion categories backed directly by `SourceRecord.exclusions`.
+public enum ExclusionPreset: String, CaseIterable, Identifiable, Sendable {
+    case computationalInstallables
+    case emailAndCalendar
+    case macOSSystem
+    case userLibraryAndTeX
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .computationalInstallables:
+            return "Node, Python, and developer installables"
+        case .emailAndCalendar:
+            return "Email and calendar archives (.ics, Outlook, .eml, .pst)"
+        case .macOSSystem:
+            return "macOS system and diagnostic files"
+        case .userLibraryAndTeX:
+            return "~/Library app internals and TinyTeX (keeps iCloud Drive)"
+        }
+    }
+
+    public var patterns: [String] {
+        switch self {
+        case .computationalInstallables:
+            return IgnoreRules.defaultInstallableDirectoryExclusions
+        case .emailAndCalendar:
+            return IgnoreRules.defaultEmailAndCalendarExclusions
+        case .macOSSystem:
+            return IgnoreRules.defaultMacOSSystemExclusions
+        case .userLibraryAndTeX:
+            return IgnoreRules.defaultUserLibraryAndTeXExclusions
+        }
+    }
+
+    public func isEnabled(in exclusions: [String]) -> Bool {
+        let existing = Set(exclusions)
+        return patterns.allSatisfy { existing.contains($0) }
+    }
+
+    public func setEnabled(_ enabled: Bool, in exclusions: inout [String]) {
+        let patternSet = Set(patterns)
+        if enabled {
+            var existing = Set(exclusions)
+            for pattern in patterns where existing.insert(pattern).inserted {
+                exclusions.append(pattern)
+            }
+        } else {
+            exclusions.removeAll { patternSet.contains($0) }
+        }
+    }
+}
+
 public struct SourceRecord: Identifiable, Codable, Sendable, Equatable {
     public static let defaultExclusions: [String] = [
         ".git", ".hg", ".svn",
         "target", ".build"
-    ] + IgnoreRules.defaultInstallableDirectoryExclusions + [
-        ".DS_Store"
     ]
+        + IgnoreRules.defaultInstallableDirectoryExclusions
+        + IgnoreRules.defaultEmailAndCalendarExclusions
+        + IgnoreRules.defaultMacOSSystemExclusions
+        + IgnoreRules.defaultUserLibraryAndTeXExclusions
+        + [".DS_Store"]
 
     public var id: String
     public var name: String

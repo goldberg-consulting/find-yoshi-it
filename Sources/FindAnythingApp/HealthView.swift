@@ -194,8 +194,24 @@ struct SourceSettingsView: View {
             }.formStyle(.grouped).scrollDisabled(true).frame(height: 160)
 
             VStack(alignment: .leading, spacing: 8) {
+                Text("Ignore categories").font(.system(size: 12, weight: .semibold))
+                Text("Toggle default noise groups on or off for this source. Changes update the pattern list below.")
+                    .font(.system(size: 11.5)).foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(ExclusionPreset.allCases) { preset in
+                        Toggle(preset.title, isOn: presetBinding(preset))
+                            .font(.system(size: 12))
+                    }
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Palette.paper, in: RoundedRectangle(cornerRadius: 6))
+                .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Palette.line))
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
                 Text("Excluded names and paths").font(.system(size: 12, weight: .semibold))
-                Text("One folder name or relative path per line. Changes take effect during the next reconciliation.")
+                Text("One folder name, glob, or relative path per line. Changes take effect during the next reconciliation.")
                     .font(.system(size: 11.5)).foregroundStyle(.secondary)
                 TextEditor(text: $exclusions).font(.system(size: 11.5, design: .monospaced)).frame(height: 105)
                     .padding(6).background(Palette.paper, in: RoundedRectangle(cornerRadius: 6))
@@ -209,11 +225,28 @@ struct SourceSettingsView: View {
                 Button("Cancel", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
                 Button("Save Settings") {
                     saving = true
-                    source.exclusions = exclusions.split(separator: "\n").map { String($0).trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+                    source.exclusions = parsedExclusions()
                     Task { await model.save(source); dismiss() }
                 }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction).disabled(source.name.trimmingCharacters(in: .whitespaces).isEmpty || saving)
             }
-        }.padding(28).frame(width: 510).background(Palette.canvas)
+        }.padding(28).frame(width: 540).background(Palette.canvas)
             .onAppear { exclusions = source.exclusions.joined(separator: "\n") }
+    }
+
+    private func parsedExclusions() -> [String] {
+        exclusions.split(separator: "\n")
+            .map { String($0).trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+    }
+
+    private func presetBinding(_ preset: ExclusionPreset) -> Binding<Bool> {
+        Binding(
+            get: { preset.isEnabled(in: parsedExclusions()) },
+            set: { enabled in
+                var list = parsedExclusions()
+                preset.setEnabled(enabled, in: &list)
+                exclusions = list.joined(separator: "\n")
+            }
+        )
     }
 }
