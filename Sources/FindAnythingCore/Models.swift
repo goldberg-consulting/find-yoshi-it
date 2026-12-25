@@ -1,6 +1,7 @@
 import Foundation
 
 public enum SourceKind: String, Codable, Sendable, CaseIterable { case local, external, network }
+public enum SourceRole: String, Codable, Sendable, CaseIterable { case primary, backup }
 public enum SourceAvailability: String, Codable, Sendable { case online, offline, scanning, paused, error }
 public enum ContentStatus: String, Codable, Sendable { case queued, indexed, needsOCR, unsupported, locked, failed, partial, denied }
 public enum SearchMode: String, Codable, Sendable, CaseIterable { case names, hybrid, exact, semantic }
@@ -73,6 +74,7 @@ public struct SourceRecord: Identifiable, Codable, Sendable, Equatable {
     public var name: String
     public var path: String
     public var kind: SourceKind
+    public var role: SourceRole
     public var availability: SourceAvailability
     public var lastScan: Date?
     public var lastError: String?
@@ -84,8 +86,8 @@ public struct SourceRecord: Identifiable, Codable, Sendable, Equatable {
     public var pendingCount: Int
     public var failedCount: Int
     public var unsupportedCount: Int
-    public init(id: String = UUID().uuidString, name: String, path: String, kind: SourceKind = .local, availability: SourceAvailability = .online, lastScan: Date? = nil, lastError: String? = nil, exclusions: [String] = SourceRecord.defaultExclusions, allowsOfflineContent: Bool = true, ocrEnabled: Bool = true, fileCount: Int = 0, indexedCount: Int = 0, pendingCount: Int = 0, failedCount: Int = 0, unsupportedCount: Int = 0) {
-        self.id = id; self.name = name; self.path = path; self.kind = kind; self.availability = availability
+    public init(id: String = UUID().uuidString, name: String, path: String, kind: SourceKind = .local, role: SourceRole = .primary, availability: SourceAvailability = .online, lastScan: Date? = nil, lastError: String? = nil, exclusions: [String] = SourceRecord.defaultExclusions, allowsOfflineContent: Bool = true, ocrEnabled: Bool = true, fileCount: Int = 0, indexedCount: Int = 0, pendingCount: Int = 0, failedCount: Int = 0, unsupportedCount: Int = 0) {
+        self.id = id; self.name = name; self.path = path; self.kind = kind; self.role = role; self.availability = availability
         self.lastScan = lastScan; self.lastError = lastError; self.exclusions = exclusions
         self.allowsOfflineContent = allowsOfflineContent; self.ocrEnabled = ocrEnabled
         self.fileCount = fileCount; self.indexedCount = indexedCount; self.pendingCount = pendingCount

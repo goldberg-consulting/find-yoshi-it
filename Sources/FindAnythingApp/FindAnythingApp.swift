@@ -57,7 +57,14 @@ struct FindAnythingApp: App {
                 Button("Reconcile All Sources") { model.scanAll() }.disabled(model.sources.isEmpty)
                 Button("Stop Indexing") { model.stopIndexing() }.disabled(!model.isIndexing)
                 Divider()
-                Button("Source Health") { model.showHealth = true }.keyboardShortcut("i", modifiers: [.command, .shift])
+                Button("Duplicate Inspector") {
+                    model.showHealth = false
+                    model.showDuplicates = true
+                }.keyboardShortcut("d", modifiers: [.command, .shift])
+                Button("Source Health") {
+                    model.showDuplicates = false
+                    model.showHealth = true
+                }.keyboardShortcut("i", modifiers: [.command, .shift])
             }
         }
         Window("Home Network", id: "network-settings") {
@@ -120,15 +127,21 @@ struct LibraryView: View {
                             .frame(minWidth: 330, idealWidth: 440, maxWidth: .infinity, maxHeight: .infinity)
                     }
                 }
-                .opacity(model.showHealth ? 0 : 1)
-                .allowsHitTesting(!model.showHealth)
-                .accessibilityHidden(model.showHealth)
+                .opacity(model.showHealth || model.showDuplicates ? 0 : 1)
+                .allowsHitTesting(!model.showHealth && !model.showDuplicates)
+                .accessibilityHidden(model.showHealth || model.showDuplicates)
 
                 HealthView()
                     .frame(minWidth: 680, maxWidth: .infinity, maxHeight: .infinity)
                     .opacity(model.showHealth ? 1 : 0)
                     .allowsHitTesting(model.showHealth)
                     .accessibilityHidden(!model.showHealth)
+
+                DuplicatesView()
+                    .frame(minWidth: 680, maxWidth: .infinity, maxHeight: .infinity)
+                    .opacity(model.showDuplicates ? 1 : 0)
+                    .allowsHitTesting(model.showDuplicates)
+                    .accessibilityHidden(!model.showDuplicates)
             }
             .background(Palette.canvas)
             .overlay {
