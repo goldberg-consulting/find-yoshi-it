@@ -825,11 +825,16 @@ final class AppModel: ObservableObject {
         let openedQuery = query
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.activates = true
-        NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: application.path, isDirectory: true), configuration: configuration) { [weak self] _, error in
+        let handler: @Sendable (NSRunningApplication?, Error?) -> Void = { [weak self] _, error in
             Task { @MainActor [weak self] in
                 if let error { self?.errorMessage = "Could not open \(application.name). \(error.localizedDescription)" }
                 else { self?.recordSuccessfulOpen(query: openedQuery, path: application.path) }
             }
+        }
+        if application.kind == .systemSetting, let url = URL(string: application.path) {
+            NSWorkspace.shared.open(url, configuration: configuration, completionHandler: handler)
+        } else {
+            NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: application.path, isDirectory: true), configuration: configuration, completionHandler: handler)
         }
     }
 

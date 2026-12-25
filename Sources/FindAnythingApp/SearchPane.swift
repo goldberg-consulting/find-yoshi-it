@@ -509,7 +509,7 @@ private struct ApplicationResultCard: View {
     var body: some View {
         Button(action: onSelect) {
             HStack(spacing: 12) {
-                FileIconView(path: application.path, fileExtension: "app", size: 32)
+                LaunchableIconView(application: application, size: 32)
                     .accessibilityHidden(true)
 
                 VStack(alignment: .leading, spacing: 3) {
@@ -517,7 +517,7 @@ private struct ApplicationResultCard: View {
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
-                    Text(application.path)
+                    Text(application.displaySubtitle)
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)

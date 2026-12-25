@@ -2,22 +2,94 @@ import AppKit
 import Darwin
 import Foundation
 
-/// A launchable application discovered independently of document indexing and Spotlight.
+/// Distinguishes launchable applications from macOS System Settings panes.
+public enum LaunchableKind: String, Sendable, Equatable, Codable {
+    case application
+    case systemSetting
+}
+
+/// A launchable application or System Settings pane discovered independently of document indexing and Spotlight.
 public struct ApplicationRecord: Identifiable, Sendable, Equatable {
     public var id: String { path }
     public let path: String
     public let name: String
     public let bundleIdentifier: String?
+    public let kind: LaunchableKind
+    public let subtitle: String?
+    public let keywords: [String]
+    public let symbolName: String?
+    public let symbolTint: String?
 
-    /// Describe an application at its user-visible bundle path.
-    public init(path: String, name: String, bundleIdentifier: String? = nil) {
+    public var displaySubtitle: String { subtitle ?? path }
+
+    /// Describe an application at its user-visible bundle path or a System Settings pane deep link.
+    public init(
+        path: String,
+        name: String,
+        bundleIdentifier: String? = nil,
+        kind: LaunchableKind = .application,
+        subtitle: String? = nil,
+        keywords: [String] = [],
+        symbolName: String? = nil,
+        symbolTint: String? = nil
+    ) {
         self.path = path
         self.name = name
         self.bundleIdentifier = bundleIdentifier
+        self.kind = kind
+        self.subtitle = subtitle
+        self.keywords = keywords
+        self.symbolName = symbolName
+        self.symbolTint = symbolTint
+    }
+
+    /// Returns true when the query strongly targets this application or System Settings pane,
+    /// promoting it ahead of ordinary document matches.
+    public func matchesTopIntent(_ rawQuery: String) -> Bool {
+        let normalizedQuery = ApplicationName.normalized(rawQuery)
+        guard !normalizedQuery.isEmpty else { return false }
+        let compactQuery = normalizedQuery.replacingOccurrences(of: " ", with: "")
+        let normalizedName = ApplicationName.normalized(name)
+        let compactName = normalizedName.replacingOccurrences(of: " ", with: "")
+
+        if normalizedName == normalizedQuery || compactName == compactQuery { return true }
+        if kind == .application {
+            if (path as NSString).lastPathComponent.lowercased() == rawQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+                return true
+            }
+            if bundleIdentifier == "com.apple.systempreferences",
+               ["settings", "preferences", "prefs", "sysprefs", "systempreferences", "systemsettings"].contains(compactQuery) {
+                return true
+            }
+            return false
+        }
+
+        let (settingQuery, hadModifier) = ApplicationName.stripSettingsModifiers(normalizedQuery)
+        guard !settingQuery.isEmpty else { return false }
+        let settingWords = settingQuery.split(separator: " ").map(String.init)
+        if !hadModifier && settingWords.allSatisfy({ ApplicationName.isSettingsModifier($0) }) { return false }
+        let compactSetting = settingQuery.replacingOccurrences(of: " ", with: "")
+        if normalizedName == settingQuery || compactName == compactSetting { return true }
+
+        let nameTokens = normalizedName.split(separator: " ").map(String.init)
+        if settingWords.count == 1, nameTokens.contains(settingQuery) { return true }
+        let minPrefixLength = hadModifier ? 3 : 4
+        if compactSetting.count >= minPrefixLength,
+           normalizedName.hasPrefix(settingQuery) || compactName.hasPrefix(compactSetting) {
+            return true
+        }
+
+        for keyword in keywords {
+            let normalizedKeyword = ApplicationName.normalized(keyword)
+            let compactKeyword = normalizedKeyword.replacingOccurrences(of: " ", with: "")
+            if normalizedKeyword == settingQuery || compactKeyword == compactSetting { return true }
+            if hadModifier, compactSetting.count >= 3, normalizedKeyword.hasPrefix(settingQuery) { return true }
+        }
+        return false
     }
 }
 
-/// Keeps a small local catalog of installed applications for immediate launcher searches.
+/// Keeps a small local catalog of installed applications and System Settings panes for immediate launcher searches.
 public actor ApplicationCatalog {
     public static var defaultRoots: [URL] {
         [
@@ -32,6 +104,7 @@ public actor ApplicationCatalog {
     private let roots: [URL]
     private let additionalRoots: @Sendable () async -> [URL]
     private let registryLookup: (@Sendable (String) -> URL?)?
+    private let systemSettings: [ApplicationRecord]
     private var resolvedApplications: [String: ApplicationRecord] = [:]
     private var attemptedNames: [String: ContinuousClock.Instant] = [:]
     private var applications: [ApplicationRecord] = []
@@ -40,8 +113,15 @@ public actor ApplicationCatalog {
     private var lastRefresh: ContinuousClock.Instant?
 
     /// Discover only the supplied application directories or bundles, using standard macOS locations by default.
-    public init(roots: [URL]? = nil, registryLookup: (@Sendable (String) -> URL?)? = nil, additionalRoots: (@Sendable () async -> [URL])? = nil) {
+    public init(
+        roots: [URL]? = nil,
+        registryLookup: (@Sendable (String) -> URL?)? = nil,
+        additionalRoots: (@Sendable () async -> [URL])? = nil,
+        includeSystemSettings: Bool? = nil
+    ) {
         self.roots = roots ?? ApplicationCatalog.defaultRoots
+        let shouldIncludeSettings = includeSystemSettings ?? (roots == nil)
+        self.systemSettings = shouldIncludeSettings ? SystemSettingsCatalog.builtInPanes : []
         self.additionalRoots = additionalRoots ?? (roots == nil ? { @Sendable in
             await MainActor.run {
                 NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }.compactMap(\.bundleURL)
@@ -75,7 +155,7 @@ public actor ApplicationCatalog {
         await task.value
     }
 
-    /// Rank cached application names by exact words, prefixes, abbreviations, and close subsequences.
+    /// Rank cached application names and System Settings panes by exact words, prefixes, keywords, abbreviations, and close subsequences.
     public func search(_ query: String, limit: Int = 8) async -> [ApplicationRecord] {
         guard limit > 0 else { return [] }
         let rawQuery = String(query.prefix(128)).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -97,11 +177,11 @@ public actor ApplicationCatalog {
                 if preferredPaths.contains(application.path) && !preferredPaths.contains(old.path) { unique[key] = application }
             } else { unique[key] = application }
         }
+        for setting in systemSettings {
+            unique["setting:" + setting.path] = setting
+        }
         return unique.values.compactMap { application -> (ApplicationRecord, Int)? in
-            let displayScore = ApplicationName.score(query, name: application.name)
-            let filename = URL(fileURLWithPath: application.path).deletingPathExtension().lastPathComponent
-            let filenameScore = ApplicationName.score(query, name: filename).map { $0 - 10 }
-            guard let score = [displayScore, filenameScore].compactMap({ $0 }).max() else { return nil }
+            guard let score = ApplicationName.score(query, record: application) else { return nil }
             return (application, score)
         }.sorted {
             if $0.1 != $1.1 { return $0.1 > $1.1 }
@@ -241,10 +321,75 @@ private enum ApplicationDiscovery {
 
 private enum ApplicationName {
     private static let locale = Locale(identifier: "en_US_POSIX")
+    private static let settingsModifiers: Set<String> = [
+        "settings", "setting", "preferences", "preference", "prefs", "pref", "system"
+    ]
 
     static func normalized(_ text: String) -> String {
         text.folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: locale)
             .components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }.joined(separator: " ")
+    }
+
+    static func isSettingsModifier(_ word: String) -> Bool {
+        settingsModifiers.contains(word)
+    }
+
+    static func stripSettingsModifiers(_ normalizedQuery: String) -> (query: String, stripped: Bool) {
+        let words = normalizedQuery.split(separator: " ").map(String.init)
+        let filtered = words.filter { !settingsModifiers.contains($0) }
+        guard !filtered.isEmpty, filtered.count < words.count else {
+            return (normalizedQuery, false)
+        }
+        return (filtered.joined(separator: " "), true)
+    }
+
+    static func score(_ query: String, record: ApplicationRecord) -> Int? {
+        if record.kind == .application {
+            let displayScore = score(query, name: record.name)
+            let filename = URL(fileURLWithPath: record.path).deletingPathExtension().lastPathComponent
+            let filenameScore = score(query, name: filename).map { $0 - 10 }
+            var best = [displayScore, filenameScore].compactMap { $0 }.max()
+            if record.bundleIdentifier == "com.apple.systempreferences",
+               ["settings", "preferences", "prefs", "sysprefs", "systempreferences", "systemsettings"].contains(query.replacingOccurrences(of: " ", with: "")) {
+                best = max(best ?? 0, 990)
+            }
+            return best
+        }
+
+        let (settingQuery, hadModifier) = stripSettingsModifiers(query)
+        guard !settingQuery.isEmpty else { return nil }
+        let settingWords = settingQuery.split(separator: " ").map(String.init)
+        // Bare modifier-only queries like "settings" or "system settings" should resolve to System Settings.app,
+        // not flood the top results with 40+ individual panes.
+        if !hadModifier && settingWords.allSatisfy({ settingsModifiers.contains($0) }) { return nil }
+
+        let compactSetting = settingQuery.replacingOccurrences(of: " ", with: "")
+        var best = score(settingQuery, name: record.name)
+
+        for keyword in record.keywords {
+            let normalizedKeyword = normalized(keyword)
+            guard !normalizedKeyword.isEmpty else { continue }
+            let compactKeyword = normalizedKeyword.replacingOccurrences(of: " ", with: "")
+            let keywordScore: Int?
+            if normalizedKeyword == settingQuery || compactKeyword == compactSetting {
+                keywordScore = 960
+            } else if settingWords.count > 1,
+                      orderedPrefixes(settingWords, tokens: normalizedKeyword.split(separator: " ").map(String.init)) {
+                keywordScore = 880
+            } else if compactSetting.count >= 3,
+                      normalizedKeyword.hasPrefix(settingQuery) || compactKeyword.hasPrefix(compactSetting) {
+                keywordScore = 840 - min(compactKeyword.count - compactSetting.count, 30)
+            } else {
+                keywordScore = nil
+            }
+            if let keywordScore {
+                best = max(best ?? 0, keywordScore)
+            }
+        }
+        if let best, hadModifier {
+            return min(1_000, best + 20)
+        }
+        return best
     }
 
     static func score(_ query: String, name: String) -> Int? {

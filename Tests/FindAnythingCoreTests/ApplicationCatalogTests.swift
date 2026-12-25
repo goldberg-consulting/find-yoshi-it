@@ -219,6 +219,47 @@ final class ApplicationCatalogTests: XCTestCase {
         XCTAssertTrue(zero.isEmpty)
     }
 
+    func test_systemSettingsPanes_matchDirectNamesSynonymsAndModifierQueries() async throws {
+        let root = try workspace()
+        defer { try? FileManager.default.removeItem(at: root) }
+        try app(root, "System Settings.app", displayName: "System Settings", bundleID: "com.apple.systempreferences")
+        let catalog = ApplicationCatalog(roots: [root], includeSystemSettings: true)
+        await catalog.refresh()
+
+        let expectedTop: [(query: String, name: String, prefix: String)] = [
+            ("sound", "Sound", "x-apple.systempreferences:com.apple.Sound-Settings.extension"),
+            ("sound settings", "Sound", "x-apple.systempreferences:com.apple.Sound-Settings.extension"),
+            ("audio", "Sound", "x-apple.systempreferences:com.apple.Sound-Settings.extension"),
+            ("volume", "Sound", "x-apple.systempreferences:com.apple.Sound-Settings.extension"),
+            ("wifi", "Wi-Fi", "x-apple.systempreferences:com.apple.wifi-settings-extension"),
+            ("wi-fi", "Wi-Fi", "x-apple.systempreferences:com.apple.wifi-settings-extension"),
+            ("wifi settings", "Wi-Fi", "x-apple.systempreferences:com.apple.wifi-settings-extension"),
+            ("bluetooth", "Bluetooth", "x-apple.systempreferences:com.apple.BluetoothSettings"),
+            ("display", "Displays", "x-apple.systempreferences:com.apple.Displays-Settings.extension"),
+            ("brightness", "Displays", "x-apple.systempreferences:com.apple.Displays-Settings.extension"),
+            ("battery", "Battery", "x-apple.systempreferences:com.apple.Battery-Settings.extension"),
+            ("privacy", "Privacy & Security", "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension"),
+            ("full disk access", "Privacy & Security", "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension"),
+            ("dark mode", "Appearance", "x-apple.systempreferences:com.apple.Appearance-Settings.extension"),
+            ("keyboard", "Keyboard", "x-apple.systempreferences:com.apple.Keyboard-Settings.extension"),
+            ("trackpad", "Trackpad", "x-apple.systempreferences:com.apple.Trackpad-Settings.extension"),
+            ("software update", "Software Update", "x-apple.systempreferences:com.apple.Software-Update-Settings.extension"),
+            ("touch id", "Touch ID & Password", "x-apple.systempreferences:com.apple.Touch-ID-Settings.extension"),
+            ("settings", "System Settings", root.appendingPathComponent("System Settings.app").path)
+        ]
+
+        for item in expectedTop {
+            let results = await catalog.search(item.query, limit: 6)
+            XCTAssertEqual(results.first?.name, item.name, "Expected '\(item.query)' to rank '\(item.name)' first, got \(results.map(\.name))")
+            XCTAssertEqual(results.first?.path, item.prefix, "Unexpected URL/path for '\(item.query)'")
+            if item.query != "settings" {
+                XCTAssertEqual(results.first?.kind, .systemSetting)
+                XCTAssertEqual(results.first?.displaySubtitle, "System Settings")
+                XCTAssertNotNil(results.first?.symbolName)
+            }
+        }
+    }
+
     private func workspace() throws -> URL {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("FindAnythingApplications-" + UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)

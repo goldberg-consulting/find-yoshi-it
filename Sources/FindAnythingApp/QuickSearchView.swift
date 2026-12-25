@@ -320,7 +320,7 @@ private struct QuickSearchResultRow: View {
                         Text(SearchHighlight.highlighted(app.name, query: query, fontSize: 13.5, highlightBackground: false))
                             .font(.system(size: 13.5, weight: .medium))
                             .lineLimit(1)
-                        Text(app.path)
+                        Text(app.displaySubtitle)
                             .font(.system(size: 11))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
@@ -408,7 +408,7 @@ private struct QuickSearchResultRow: View {
     private var rowIcon: some View {
         switch item {
         case .application(let app):
-            FileIconView(path: app.path, isFolder: false, fileExtension: "app", isOffline: false, size: 32)
+            LaunchableIconView(application: app, size: 32)
         case .document(let document):
             FileIconView(
                 path: document.path,
@@ -423,7 +423,9 @@ private struct QuickSearchResultRow: View {
     private var accessibilityLabel: String {
         switch item {
         case .application(let app):
-            return "\(app.name), application, \(app.path)"
+            return app.kind == .systemSetting
+                ? "\(app.name), System Settings"
+                : "\(app.name), application, \(app.path)"
         case .document(let document):
             let passage = document.passages.first
             return "\(document.filename), \(document.sourceName), \(document.availability == .offline ? "offline, " : "")\(passage?.location ?? document.path)"

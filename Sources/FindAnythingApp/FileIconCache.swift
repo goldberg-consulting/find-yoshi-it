@@ -1,4 +1,5 @@
 import AppKit
+import FindAnythingCore
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -132,6 +133,46 @@ struct FileIconView: View {
             if !Task.isCancelled {
                 image = loaded
             }
+        }
+    }
+}
+
+/// Renders either an app bundle icon or a native-style SF Symbol badge for a macOS System Settings pane.
+struct LaunchableIconView: View {
+    let application: ApplicationRecord
+    var size: CGFloat = 32
+
+    var body: some View {
+        if application.kind == .systemSetting {
+            let tint = badgeColor(application.symbolTint)
+            ZStack {
+                RoundedRectangle(cornerRadius: size * 0.24, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [tint.opacity(0.92), tint],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+                Image(systemName: application.symbolName ?? "gear")
+                    .font(.system(size: size * 0.50, weight: .semibold))
+                    .foregroundStyle(.white)
+            }
+            .frame(width: size, height: size)
+        } else {
+            FileIconView(path: application.path, isFolder: false, fileExtension: "app", isOffline: false, size: size)
+        }
+    }
+
+    private func badgeColor(_ name: String?) -> Color {
+        switch name {
+        case "blue": return Color(red: 0.05, green: 0.48, blue: 1.0)
+        case "pink": return Color(red: 0.96, green: 0.18, blue: 0.45)
+        case "red": return Color(red: 0.95, green: 0.24, blue: 0.22)
+        case "green": return Color(red: 0.18, green: 0.78, blue: 0.35)
+        case "indigo": return Color(red: 0.35, green: 0.34, blue: 0.84)
+        case "teal": return Color(red: 0.19, green: 0.69, blue: 0.78)
+        default: return Color(red: 0.52, green: 0.53, blue: 0.56)
         }
     }
 }

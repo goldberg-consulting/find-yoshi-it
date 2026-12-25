@@ -40,10 +40,7 @@ enum SearchRow: Identifiable {
     }
 
     static func ordered(_ applications: [ApplicationRecord], _ results: [SearchResult], query: String) -> [Self] {
-        let term = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let explicit = applications.filter {
-            $0.name.lowercased() == term || ($0.path as NSString).lastPathComponent.lowercased() == term
-        }
+        let explicit = applications.filter { $0.matchesTopIntent(query) }
         let groups = ResultGroup.make(results)
         let split = groups.firstIndex { $0.first.searchTier(query) >= 5 } ?? groups.endIndex
         var rows = explicit.map(Self.application)

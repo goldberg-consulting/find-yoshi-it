@@ -282,7 +282,8 @@ final class QuickSearchModel: ObservableObject {
         selectedID = item.id
         let path: String
         switch item {
-        case .application(let app): path = app.path
+        case .application(let app):
+            path = app.kind == .systemSetting ? SystemSettingsCatalog.systemSettingsAppPath : app.path
         case .document(let result):
             guard result.availability != .offline else {
                 errorMessage = "\(result.sourceName) is offline. Reconnect it to reveal the original file."
@@ -314,7 +315,11 @@ final class QuickSearchModel: ObservableObject {
         }
         switch item {
         case .application(let app):
-            NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: app.path), configuration: configuration, completionHandler: handler)
+            if app.kind == .systemSetting, let url = URL(string: app.path) {
+                NSWorkspace.shared.open(url, configuration: configuration, completionHandler: handler)
+            } else {
+                NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: app.path), configuration: configuration, completionHandler: handler)
+            }
         case .document(let document):
             let coordinate = FileCoordinate(passage: document.passages.first)
             CoordinateOpener.open(
@@ -328,7 +333,8 @@ final class QuickSearchModel: ObservableObject {
     }
 
     func applicationIcon(_ app: ApplicationRecord) -> NSImage? {
-        FileIconCache.shared.cachedIcon(path: app.path)
+        guard app.kind == .application else { return nil }
+        return FileIconCache.shared.cachedIcon(path: app.path)
     }
 
     private func searchApplications(revision requestedRevision: Int) {
@@ -339,7 +345,7 @@ final class QuickSearchModel: ObservableObject {
             guard let self else { return }
             let results = await self.library.findApplications(requestedQuery, limit: 6)
             guard !Task.isCancelled, self.isVisible, requestedRevision == self.revision else { return }
-            for app in results {
+            for app in results where app.kind == .application {
                 FileIconCache.shared.preload(path: app.path)
             }
             self.applications = results
