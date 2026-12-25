@@ -184,31 +184,83 @@ public actor SearchEngine {
             scanExclusions[source.id] = source.exclusions
         }
         if previous.exclusions != source.exclusions {
-            for row in try database.rows("SELECT relative_path FROM folders WHERE source_id=?", [.text(source.id)]) {
-                let path = row.string("relative_path")
-                if LocalFiles.excluded(path, patterns: source.exclusions) {
-                    try database.execute("DELETE FROM folders WHERE source_id=? AND relative_path=?", [.text(source.id), .text(path)])
-                }
+            _ = try purgeExcludedEntries(forSourceID: source.id, exclusions: source.exclusions, finalize: true)
+        } else {
+            try syncHotSource(source.id)
+        }
+    }
+
+    /// Removes already-indexed files and folders matching built-in `IgnoreRules` or per-source exclusions.
+    /// Returns the total number of removed file rows.
+    @discardableResult
+    public func purgeIgnoredEntries(sourceID: String? = nil) throws -> Int {
+        let targets: [SourceRecord]
+        if let sourceID {
+            targets = [try source(sourceID)]
+        } else {
+            targets = try sources()
+        }
+        var removedFiles = 0
+        var touchedSources: [String] = []
+        for target in targets {
+            let removed = try purgeExcludedEntries(forSourceID: target.id, exclusions: target.exclusions, finalize: false)
+            if removed.files > 0 || removed.folders > 0 {
+                removedFiles += removed.files
+                touchedSources.append(target.id)
             }
-            var cursor: Int64 = 0
-            while true {
-                let batch = try database.rows("SELECT id,relative_path FROM files WHERE source_id=? AND id>? ORDER BY id LIMIT 500",[.text(source.id),.integer(cursor)])
-                guard !batch.isEmpty else { break }
-                try database.transaction {
-                    for file in batch where LocalFiles.excluded(file.string("relative_path"),patterns:source.exclusions) {
-                        try database.execute("DELETE FROM files WHERE id=?",[.integer(file.int("id"))])
-                    }
-                }
-                cursor = batch.last!.int("id")
-            }
+        }
+        if !touchedSources.isEmpty {
             try cleanOrphans()
             vectorIndex.purge()
             hotIndex.releaseIdleConnections()
             try database.purgeDeletedText()
-            try hotIndex.reloadSource(source.id, from: database)
-        } else {
-            try syncHotSource(source.id)
+            for id in touchedSources {
+                try hotIndex.reloadSource(id, from: database)
+            }
         }
+        return removedFiles
+    }
+
+    private func purgeExcludedEntries(forSourceID sourceID: String, exclusions: [String], finalize: Bool) throws -> (files: Int, folders: Int) {
+        let matcher = ExclusionMatcher(patterns: exclusions)
+        var removedFolders = 0
+        let folderRows = try database.rows("SELECT relative_path FROM folders WHERE source_id=?", [.text(sourceID)])
+        let excludedFolders = folderRows.map { $0.string("relative_path") }.filter { matcher.matchesRelativePath($0) }
+        for start in stride(from: 0, to: excludedFolders.count, by: 1_000) {
+            let slice = excludedFolders[start..<min(start + 1_000, excludedFolders.count)]
+            try database.transaction {
+                for path in slice {
+                    try database.execute("DELETE FROM folders WHERE source_id=? AND relative_path=?", [.text(sourceID), .text(path)])
+                }
+            }
+            removedFolders += slice.count
+        }
+        var removedFiles = 0
+        var cursor: Int64 = 0
+        while true {
+            let batch = try database.rows("SELECT id,relative_path FROM files WHERE source_id=? AND id>? ORDER BY id LIMIT 2000", [.text(sourceID), .integer(cursor)])
+            guard !batch.isEmpty else { break }
+            let excludedIDs = batch.compactMap { file -> Int64? in
+                matcher.matchesRelativePath(file.string("relative_path")) ? file.int("id") : nil
+            }
+            if !excludedIDs.isEmpty {
+                try database.transaction {
+                    for id in excludedIDs {
+                        try database.execute("DELETE FROM files WHERE id=?", [.integer(id)])
+                    }
+                }
+                removedFiles += excludedIDs.count
+            }
+            cursor = batch.last!.int("id")
+        }
+        if finalize {
+            try cleanOrphans()
+            vectorIndex.purge()
+            hotIndex.releaseIdleConnections()
+            try database.purgeDeletedText()
+            try hotIndex.reloadSource(sourceID, from: database)
+        }
+        return (removedFiles, removedFolders)
     }
 
     public func removeSource(id: String) throws {

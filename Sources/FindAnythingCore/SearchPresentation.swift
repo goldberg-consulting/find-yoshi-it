@@ -20,7 +20,9 @@ public enum SearchPresentation {
 
     public static func isDependencyPath(_ path: String) -> Bool {
         let parts = path.lowercased().split(separator: "/").map(String.init)
-        return parts.contains(where: dependencyDirectories.contains) || (path as NSString).pathExtension.lowercased() == "node"
+        return parts.contains(where: dependencyDirectories.contains)
+            || (path as NSString).pathExtension.lowercased() == "node"
+            || IgnoreRules.shouldIgnoreDirectoryPath(path)
     }
 
     static func explicitlyRequests(_ component: String, query: String) -> Bool {

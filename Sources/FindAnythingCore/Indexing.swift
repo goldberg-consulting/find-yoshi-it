@@ -394,21 +394,20 @@ extension SearchEngine {
             try database.execute("UPDATE sources SET availability='scanning',last_error=NULL WHERE id=?", [.text(sourceID)])
             if !continuing {
                 try database.execute("DELETE FROM scan_directories WHERE source_id=?", [.text(sourceID)])
-                for scope in scopes where !IgnoreRules.isSkippedSystemPath(scope) {
+                for scope in scopes where !IgnoreRules.isSkippedSystemPath(scope) && !IgnoreRules.shouldIgnore(relativePath: scope) {
                     try database.execute("INSERT INTO scan_directories(source_id,relative_path) VALUES(?,?)", [.text(sourceID), .text(scope)])
                 }
                 try database.execute("UPDATE sources SET scan_scopes=?,scan_generation=?,scan_incomplete=0 WHERE id=?", [scopes == [""] ? .null : .text("scoped"), .text(generation), .text(sourceID)])
             } else {
-                // Prune any virtual system directories (e.g. .nofollow/...) left behind in a resumed frontier.
-                try database.execute("""
-                    DELETE FROM scan_directories
-                    WHERE source_id=? AND done=0 AND (
-                        relative_path IN ('.nofollow','.resolve','.vol')
-                        OR relative_path LIKE '.nofollow/%' OR relative_path LIKE '%/.nofollow/%' OR relative_path LIKE '%/.nofollow'
-                        OR relative_path LIKE '.resolve/%' OR relative_path LIKE '%/.resolve/%' OR relative_path LIKE '%/.resolve'
-                        OR relative_path LIKE '.vol/%' OR relative_path LIKE '%/.vol/%' OR relative_path LIKE '%/.vol'
-                    )
-                    """, [.text(sourceID)])
+                // Prune any skipped system, installable/cache, or excluded directories left behind in a resumed frontier.
+                let resumeMatcher = ExclusionMatcher(patterns: try cachedExclusions(sourceID))
+                let pending = try database.rows("SELECT relative_path FROM scan_directories WHERE source_id=? AND done=0", [.text(sourceID)])
+                for pendingRow in pending {
+                    let relative = pendingRow.string("relative_path")
+                    if IgnoreRules.isSkippedSystemPath(relative) || resumeMatcher.matchesRelativePath(relative) {
+                        try database.execute("DELETE FROM scan_directories WHERE source_id=? AND relative_path=?", [.text(sourceID), .text(relative)])
+                    }
+                }
             }
         }
         try syncHotSource(sourceID)
@@ -424,13 +423,15 @@ extension SearchEngine {
 
             let exclusions = try cachedExclusions(sourceID)
             let matcher = ExclusionMatcher(patterns: exclusions)
-            var skippedSystemDirs: [String] = []
+            var skippedDirs: [String] = []
             var dirItems: [(relative: String, url: URL)] = []
             dirItems.reserveCapacity(batchDirs.count)
             for relative in batchDirs {
                 let url = relative.isEmpty ? root : root.appendingPathComponent(relative, isDirectory: true)
-                if IgnoreRules.isSkippedSystemPath(relative) || IgnoreRules.isSkippedSystemPath(url.path) {
-                    skippedSystemDirs.append(relative)
+                if IgnoreRules.isSkippedSystemPath(relative)
+                    || IgnoreRules.isSkippedSystemPath(url.path)
+                    || matcher.matchesRelativePath(relative) {
+                    skippedDirs.append(relative)
                 } else {
                     dirItems.append((relative: relative, url: url))
                 }
@@ -452,7 +453,7 @@ extension SearchEngine {
             var foldersToUpsert: [(relative: String, name: String)] = []
             var subdirsToQueue: [String] = []
             var filesToObserve: [PreparedFileEntry] = []
-            var completedDirs: [String] = skippedSystemDirs
+            var completedDirs: [String] = skippedDirs
             var failedDirs: [(relative: String, error: Error)] = []
 
             for item in listed {

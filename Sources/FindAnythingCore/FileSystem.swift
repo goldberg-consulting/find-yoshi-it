@@ -56,33 +56,88 @@ struct ReadForIndexingResult: Sendable {
 struct ExclusionMatcher: Sendable {
     let exactNames: Set<String>
     let globNames: [String]
+    let directoryOnlyGlobNames: [String]
     let pathPatterns: [String]
+    let pathSequences: [[String]]
 
     init(patterns: [String]) {
         var exact = Set<String>()
         var globs: [String] = []
+        var dirOnlyGlobs: [String] = []
         var paths: [String] = []
+        var sequences: [[String]] = []
         for raw in patterns {
-            let pattern = raw.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            let trimmedWhitespace = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            let isDirectoryOnly = trimmedWhitespace.hasSuffix("/")
+            let pattern = trimmedWhitespace.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
             guard !pattern.isEmpty else { continue }
             if pattern.contains("/") {
-                paths.append(pattern)
+                if pattern.contains("*") || pattern.contains("?") || pattern.contains("[") {
+                    paths.append(pattern)
+                } else {
+                    sequences.append(pattern.split(separator: "/").map { $0.lowercased() })
+                }
             } else if pattern.contains("*") || pattern.contains("?") || pattern.contains("[") {
-                globs.append(pattern)
+                if isDirectoryOnly {
+                    dirOnlyGlobs.append(pattern)
+                } else {
+                    globs.append(pattern)
+                }
             } else {
                 exact.insert(pattern)
             }
         }
         self.exactNames = exact
         self.globNames = globs
+        self.directoryOnlyGlobNames = dirOnlyGlobs
         self.pathPatterns = paths
+        self.pathSequences = sequences
     }
 
-    var isEmpty: Bool { exactNames.isEmpty && globNames.isEmpty && pathPatterns.isEmpty }
+    var isEmpty: Bool {
+        exactNames.isEmpty && globNames.isEmpty && directoryOnlyGlobNames.isEmpty && pathPatterns.isEmpty && pathSequences.isEmpty
+    }
 
-    func matchesSingleName(_ name: String) -> Bool {
+    private static func looksLikeDirectoryName(_ name: String) -> Bool {
+        let ext = (name as NSString).pathExtension
+        return ext.isEmpty || ext.allSatisfy(\.isNumber)
+    }
+
+    func matchesSingleName(_ name: String, isKnownDirectory: Bool = false) -> Bool {
         if exactNames.contains(name) { return true }
         for glob in globNames where fnmatch(glob, name, 0) == 0 { return true }
+        if !directoryOnlyGlobNames.isEmpty && (isKnownDirectory || Self.looksLikeDirectoryName(name)) {
+            for glob in directoryOnlyGlobNames where fnmatch(glob, name, 0) == 0 { return true }
+        }
+        return false
+    }
+
+    private func matchesPathSequence(_ relative: String, suffixOnly: Bool) -> Bool {
+        guard !pathSequences.isEmpty, relative.contains("/") else { return false }
+        let trimmed = relative.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard !trimmed.isEmpty else { return false }
+        let lowerComponents = trimmed.split(separator: "/").map { $0.lowercased() }
+        for sequence in pathSequences where lowerComponents.count >= sequence.count {
+            if suffixOnly {
+                let offset = lowerComponents.count - sequence.count
+                var matched = true
+                for index in 0..<sequence.count where lowerComponents[offset + index] != sequence[index] {
+                    matched = false
+                    break
+                }
+                if matched { return true }
+            } else {
+                let lastStart = lowerComponents.count - sequence.count
+                for start in 0...lastStart {
+                    var matched = true
+                    for index in 0..<sequence.count where lowerComponents[start + index] != sequence[index] {
+                        matched = false
+                        break
+                    }
+                    if matched { return true }
+                }
+            }
+        }
         return false
     }
 
@@ -90,14 +145,16 @@ struct ExclusionMatcher: Sendable {
         guard !relative.isEmpty else { return false }
         if IgnoreRules.shouldIgnore(relativePath: relative) { return true }
         guard !isEmpty else { return false }
+        if matchesPathSequence(relative, suffixOnly: false) { return true }
         for pattern in pathPatterns {
             if relative == pattern || relative.hasPrefix(pattern + "/") || fnmatch(pattern, relative, 0) == 0 { return true }
         }
-        guard !exactNames.isEmpty || !globNames.isEmpty else { return false }
-        for component in relative.split(separator: "/") {
+        guard !exactNames.isEmpty || !globNames.isEmpty || !directoryOnlyGlobNames.isEmpty else { return false }
+        let components = relative.split(separator: "/")
+        for (index, component) in components.enumerated() {
             let name = String(component)
-            if exactNames.contains(name) { return true }
-            for glob in globNames where fnmatch(glob, name, 0) == 0 { return true }
+            let isNonLeafDirectory = index < components.count - 1
+            if matchesSingleName(name, isKnownDirectory: isNonLeafDirectory) { return true }
         }
         return false
     }
@@ -106,6 +163,7 @@ struct ExclusionMatcher: Sendable {
     func matchesChild(name: String, relativePath: String) -> Bool {
         if IgnoreRules.shouldIgnoreFile(name: name) { return true }
         if matchesSingleName(name) { return true }
+        if matchesPathSequence(relativePath, suffixOnly: true) { return true }
         for pattern in pathPatterns {
             if relativePath == pattern || relativePath.hasPrefix(pattern + "/") || fnmatch(pattern, relativePath, 0) == 0 { return true }
         }
@@ -148,14 +206,16 @@ enum LocalFiles {
         relativePrefix: String,
         noIndexCache: NoIndexDirectoryCache? = nil
     ) throws -> [DirectoryEntry]? {
-        if IgnoreRules.isSkippedSystemPath(relativePrefix) || IgnoreRules.isSkippedSystemPath(directory.path) {
+        if IgnoreRules.isSkippedSystemPath(relativePrefix)
+            || IgnoreRules.isSkippedSystemPath(directory.path)
+            || (!relativePrefix.isEmpty && matcher.matchesRelativePath(relativePrefix)) {
             return nil
         }
-        if IgnoreRules.hasNoIndexAncestor(relativePath: relativePrefix, root: root, cache: noIndexCache) { return nil }
+        if IgnoreRules.hasDirectorySkipAncestor(relativePath: relativePrefix, root: root, cache: noIndexCache) { return nil }
         guard directory.resolvingSymlinksInPath().path == directory.standardizedFileURL.path else { throw DatabaseError(message:"A folder was redirected through a symbolic link. It was not scanned.") }
         let keys: Set<URLResourceKey> = [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey, .attributeModificationDateKey]
         let urls = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: Array(keys))
-        let hasMarker = IgnoreRules.containsNoIndexMarker(entryNames: urls.map { $0.lastPathComponent })
+        let hasMarker = IgnoreRules.containsDirectorySkipMarker(entryNames: urls.map { $0.lastPathComponent })
         noIndexCache?.record(relativePath: relativePrefix, hasMarker: hasMarker)
         if hasMarker { return nil }
         return try buildDirectoryEntries(urls, keys: keys, excluding: matcher, relativePrefix: relativePrefix)
@@ -167,8 +227,8 @@ enum LocalFiles {
         for url in urls {
             let name = url.lastPathComponent
             if IgnoreRules.skippedSystemDirectoryNames.contains(name) { continue }
+            let relative = relativePrefix.isEmpty ? name : relativePrefix + "/" + name
             if let matcher {
-                let relative = relativePrefix.isEmpty ? name : relativePrefix + "/" + name
                 if matcher.matchesChild(name: name, relativePath: relative) { continue }
             } else if IgnoreRules.shouldIgnoreFile(name: name) {
                 continue
