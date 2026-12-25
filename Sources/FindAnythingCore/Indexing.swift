@@ -983,6 +983,7 @@ extension SearchEngine {
 
     private func backfillVectors(sourceID: String, progress: @escaping @Sendable (IndexProgress) async -> Void, discovered: Int, processed: Int) async throws {
         guard encoder.isAvailable else { return }
+        defer { vectorIndex.flushIfDirty() }
         var cursor: Int64 = 0
         var count = 0
         while true {
@@ -1000,7 +1001,9 @@ extension SearchEngine {
             // Content can be removed or access revoked while workers run. Validate
             // ownership for the entire batch in one query before attaching vectors.
             let matching = encoded.filter { $0.modelID == encoder.modelID }
+            var committedForANN: [(id: Int64, vector: [Float])] = []
             if !matching.isEmpty {
+                committedForANN.reserveCapacity(matching.count)
                 try database.transaction {
                     let placeholders = matching.map { _ in "?" }.joined(separator: ",")
                     let idArgs = matching.map { SQLValue.integer($0.id) }
@@ -1015,8 +1018,12 @@ extension SearchEngine {
                             INSERT INTO vectors(passage_id,model,vector) VALUES(?,?,?)
                             ON CONFLICT(passage_id) DO UPDATE SET model=excluded.model,vector=excluded.vector
                             """, [.integer(passage.id), .text(passage.modelID), .blob(passage.data)])
+                        committedForANN.append((id: passage.id, vector: passage.vector))
                         count += 1
                     }
+                }
+                if !committedForANN.isEmpty {
+                    vectorIndex.appendEncoded(committedForANN, database: database)
                 }
             }
             cursor = batch.last!.int("id")
@@ -1031,6 +1038,7 @@ extension SearchEngine {
             try database.execute("DELETE FROM jobs WHERE file_id=?", [.integer(fileID)])
             try cleanOrphans()
         }
+        vectorIndex.purge()
         hotIndex.releaseIdleConnections()
         try database.purgeDeletedText()
         hotIndex.markFileDenied(fileID, dataVersion: try? database.dataVersion())
@@ -1044,6 +1052,7 @@ extension SearchEngine {
             try database.execute("DELETE FROM jobs WHERE file_id IN (SELECT id FROM files WHERE source_id=? AND status='denied')", [.text(sourceID)])
             try cleanOrphans()
         }
+        vectorIndex.purge()
         hotIndex.releaseIdleConnections()
         try database.purgeDeletedText()
         try hotIndex.reloadSource(sourceID, from: database)

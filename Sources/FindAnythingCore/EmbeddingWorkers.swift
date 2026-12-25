@@ -16,6 +16,7 @@ struct EncodedPassage: Sendable {
     let id: Int64
     let modelID: String
     let data: Data
+    let vector: [Float]
 }
 
 /// Serial workers own independent embedding models (Core ML BGE or NaturalLanguage).
@@ -72,12 +73,23 @@ private actor EmbeddingWorker {
         try Task.checkCancellation()
         if encoder == nil { encoder = encoderFactory() }
         guard let encoder, encoder.isAvailable else { return [] }
-        return try inputs.compactMap { input in
+        var output: [EncodedPassage] = []
+        output.reserveCapacity(inputs.count)
+        let batchSize = RetrievalEmbedding.preferredBatchSize
+        var offset = 0
+        while offset < inputs.count {
             try Task.checkCancellation()
-            guard let vector = encoder.encodePassage(input.text, title: input.title) else { return nil }
-            let packed = SemanticEncoder.pack(vector)
-            guard !packed.isEmpty else { return nil }
-            return EncodedPassage(id: input.id, modelID: encoder.modelID, data: packed)
+            let end = min(offset + batchSize, inputs.count)
+            let slice = inputs[offset..<end]
+            offset = end
+            let vectors = encoder.encodePassagesBatch(slice.map { ($0.text, $0.title) })
+            for (input, vector) in zip(slice, vectors) {
+                guard let vector else { continue }
+                let packed = SemanticEncoder.pack(vector)
+                guard !packed.isEmpty else { continue }
+                output.append(EncodedPassage(id: input.id, modelID: encoder.modelID, data: packed, vector: vector))
+            }
         }
+        return output
     }
 }

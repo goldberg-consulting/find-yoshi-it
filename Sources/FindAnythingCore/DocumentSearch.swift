@@ -26,16 +26,55 @@ extension SearchEngine {
             let right = terms.filter { passages[b].text.lowercased().contains($0) }.count
             return left == right ? a < b : left > right
         }
+
+        let storedSimilarities: [Int64: Double]
+        if let queryVector {
+            storedSimilarities = try database.storedVectorSimilarities(
+                passageIDs: passages.map(\.id),
+                modelID: encoder.modelID,
+                query: queryVector
+            )
+        } else {
+            storedSimilarities = [:]
+        }
+
+        var unindexed: [(index: Int, lexical: Double, text: String)] = []
         for index in order {
             try Task.checkCancellation()
             let passage = passages[index]
             let lexical = Double(terms.filter { passage.text.lowercased().contains($0) }.count) * 0.015
-            var score = lexical
-            if let queryVector {
-                if Date() >= deadline { partial = true; break }
-                if let vector = retrievalEmbedding?.encode(passage.text) { score += SemanticEncoder.cosine(queryVector, vector) }
+            if queryVector != nil {
+                if let stored = storedSimilarities[passage.id] {
+                    ranked.append((index, lexical + stored))
+                } else {
+                    unindexed.append((index, lexical, passage.text))
+                }
+            } else if lexical > 0 {
+                ranked.append((index, lexical))
             }
-            if queryVector != nil || lexical > 0 { ranked.append((index, score)) }
+        }
+
+        if let queryVector, let model = retrievalEmbedding, !unindexed.isEmpty {
+            let chunkSize = 16
+            var offset = 0
+            while offset < unindexed.count {
+                try Task.checkCancellation()
+                if Date() >= deadline {
+                    partial = true
+                    break
+                }
+                let end = min(offset + chunkSize, unindexed.count)
+                let slice = unindexed[offset..<end]
+                offset = end
+                let vectors = model.encodeBatch(slice.map(\.text))
+                for (entry, vector) in zip(slice, vectors) {
+                    var score = entry.lexical
+                    if let vector {
+                        score += SemanticEncoder.cosine(queryVector, vector)
+                    }
+                    ranked.append((entry.index, score))
+                }
+            }
         }
         ranked.sort { $0.1 == $1.1 ? $0.0 < $1.0 : $0.1 > $1.1 }
         var seen = Set<Int>()
@@ -50,15 +89,57 @@ extension SearchEngine {
 
     func rerank(_ results: [SearchResult], query: String) throws -> [SearchResult] {
         guard let model = retrievalEmbedding, let vector = model.encode(query, query: true) else { return results }
+        return try rerank(results, queryVector: vector) { texts in
+            model.encodeBatch(texts)
+        }
+    }
+
+    /// Reranks up to 40 verified candidates by reusing stored passage vectors in SQLite first
+    /// and batch-encoding only unindexed snippets within the 1-second latency budget.
+    func rerank(
+        _ results: [SearchResult],
+        queryVector: [Float],
+        encodeUncachedBatch: ([String]) -> [[Float]?]
+    ) throws -> [SearchResult] {
         let deadline = Date().addingTimeInterval(1)
+        let topCandidates = Array(results.prefix(40))
+        let passageIDs = topCandidates.compactMap { $0.passages.first?.id }
+        let storedByPassageID = try database.storedVectorSimilarities(
+            passageIDs: passageIDs,
+            modelID: encoder.modelID,
+            query: queryVector
+        )
+
         var similarities: [Int64: Double] = [:]
-        for item in results.prefix(40) {
+        similarities.reserveCapacity(topCandidates.count)
+        var uncached: [(fileID: Int64, text: String)] = []
+
+        for item in topCandidates {
             try Task.checkCancellation()
-            guard Date() < deadline else { break }
             guard let passage = item.passages.first else { continue }
-            let text = item.filename + "\n" + passage.location + "\n" + passage.text
-            guard let embedding = model.encode(text) else { continue }
-            similarities[item.fileID] = SemanticEncoder.cosine(vector, embedding)
+            if let stored = storedByPassageID[passage.id] {
+                similarities[item.fileID] = stored
+            } else {
+                let text = item.filename + "\n" + passage.location + "\n" + passage.text
+                uncached.append((item.fileID, text))
+            }
+        }
+
+        if !uncached.isEmpty {
+            let chunkSize = 16
+            var offset = 0
+            while offset < uncached.count {
+                try Task.checkCancellation()
+                guard Date() < deadline else { break }
+                let end = min(offset + chunkSize, uncached.count)
+                let slice = uncached[offset..<end]
+                offset = end
+                let embeddings = encodeUncachedBatch(slice.map(\.text))
+                for (entry, embedding) in zip(slice, embeddings) {
+                    guard let embedding else { continue }
+                    similarities[entry.fileID] = SemanticEncoder.cosine(queryVector, embedding)
+                }
+            }
         }
         return Self.fuseRerankScores(candidates: results, semanticSimilarities: similarities)
     }

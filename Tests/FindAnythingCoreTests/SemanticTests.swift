@@ -410,6 +410,121 @@ final class SemanticTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(Double(exactHits) / Double(cases.count), 0.90)
         XCTAssertGreaterThanOrEqual(Double(intendedHits) / Double(cases.count), 0.75)
     }
+
+    func test_vectorANNIndex_when_populated_expects_sidecarPersistenceReadOnlyViewAndTriggerSync() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let folder = root.appendingPathComponent("docs")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let dim = 64
+        let modelID = "test-ann-i8-v1"
+        let topics = ["budget", "clinical", "security", "database", "travel", "legal", "hiring", "design"]
+        for i in 0..<40 {
+            let topic = topics[i % topics.count]
+            try Data("Document \(i) focusing on \(topic) metrics and planning notes.".utf8)
+                .write(to: folder.appendingPathComponent("\(topic)-\(i).md"))
+        }
+
+        let makeEncoder: @Sendable () -> SemanticEncoder = {
+            SemanticEncoder(backend: .appleNLEmbedding, modelID: modelID, dimension: dim, modelDescription: "Test ANN") { text, _ in
+                Self.topicVector(for: text, topics: topics, dimension: dim)
+            }
+        }
+        let workers = EmbeddingWorkers(workerCount: 2, encoderFactory: makeEncoder)
+        let dbURL = root.appendingPathComponent("index.sqlite")
+        let engine = try SearchEngine(databaseURL: dbURL, encoder: makeEncoder(), embeddingWorkers: workers)
+        let source = try await engine.addSource(url: folder)
+        try await engine.scan(sourceID: source.id)
+
+        // Sidecar files should exist after backfill flush.
+        let (indexURL, metaURL) = await engine.vectorSidecarURLs()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: indexURL.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: metaURL.path))
+
+        // Profiled semantic search should execute USearch i8 ANN + exact rescore (never brute-force scan).
+        let profile = try await engine.profile(SearchRequest(query: "clinical study", mode: .semantic, limit: 5))
+        XCTAssertGreaterThanOrEqual(profile.resultCount, 5)
+        XCTAssertTrue(profile.stages.contains { $0.stage == "vector ANN (USearch i8)" }, "Expected USearch i8 stage, saw: \(profile.stages.map(\.stage))")
+        XCTAssertTrue(profile.stages.contains { $0.stage == "vector exact rescore" }, "Expected rescore stage, saw: \(profile.stages.map(\.stage))")
+        XCTAssertFalse(profile.stages.contains { $0.stage == "exact packed vectors" }, "Should not fall back to brute-force scan")
+
+        let writerResults = try await engine.search(SearchRequest(query: "clinical study", mode: .semantic, limit: 5))
+        XCTAssertTrue(writerResults.allSatisfy { $0.filename.hasPrefix("clinical-") })
+
+        // Read-only SearchEngine should load via mmap view(path:) and return matching top results.
+        let reader = try SearchEngine(databaseURL: dbURL, readOnly: true, encoder: makeEncoder(), embeddingWorkers: workers)
+        let readerResults = try await reader.search(SearchRequest(query: "clinical study", mode: .semantic, limit: 5))
+        XCTAssertEqual(readerResults.map(\.fileID), writerResults.map(\.fileID))
+
+        // Direct SQL delete should bump vectors_deletes trigger and trigger clean ANN resync.
+        let db = try Database(url: dbURL)
+        let clinicalID = try XCTUnwrap(writerResults.first?.fileID)
+        try db.execute("""
+            DELETE FROM vectors WHERE passage_id IN (
+                SELECT p.id FROM passages p JOIN files f ON f.content_id=p.content_id WHERE f.id=?
+            )
+            """, [.integer(clinicalID)])
+        let afterDelete = try await engine.search(SearchRequest(query: "clinical study", mode: .semantic, limit: 10))
+        XCTAssertFalse(afterDelete.contains { $0.fileID == clinicalID })
+    }
+
+    func test_vectorANNIndex_when_revokedOrSourceRemoved_expects_sidecarPurgedImmediately() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let folder = root.appendingPathComponent("private")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        try Data("Confidential merger valuation details.".utf8).write(to: folder.appendingPathComponent("secret.md"))
+        try Data("Public holiday office calendar.".utf8).write(to: folder.appendingPathComponent("public.md"))
+
+        let dim = 32
+        let modelID = "test-ann-purge-v1"
+        let makeEncoder: @Sendable () -> SemanticEncoder = {
+            SemanticEncoder(backend: .appleNLEmbedding, modelID: modelID, dimension: dim, modelDescription: "Test Purge") { text, _ in
+                Self.deterministicVector(for: text, dimension: dim)
+            }
+        }
+        let workers = EmbeddingWorkers(workerCount: 1, encoderFactory: makeEncoder)
+        let dbURL = root.appendingPathComponent("index.sqlite")
+        let engine = try SearchEngine(databaseURL: dbURL, encoder: makeEncoder(), embeddingWorkers: workers)
+        let source = try await engine.addSource(url: folder)
+        try await engine.scan(sourceID: source.id)
+
+        let (indexURL, metaURL) = await engine.vectorSidecarURLs()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: indexURL.path))
+
+        let before = try await engine.search(SearchRequest(query: "Confidential merger", mode: .semantic, limit: 5))
+        let secretFile = try XCTUnwrap(before.first { $0.filename == "secret.md" })
+
+        // Revoking a file immediately purges sidecar files on disk so revoked vectors cannot linger.
+        try await engine.invalidateAccess(fileID: secretFile.fileID)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: indexURL.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: metaURL.path))
+
+        let afterRevoke = try await engine.search(SearchRequest(query: "Confidential merger", mode: .semantic, limit: 5))
+        XCTAssertFalse(afterRevoke.contains { $0.filename == "secret.md" })
+        // Searching remaining public content rebuilt the clean sidecar without the revoked vector.
+        XCTAssertTrue(FileManager.default.fileExists(atPath: indexURL.path))
+
+        // Removing the source purges sidecar files completely.
+        try await engine.removeSource(id: source.id)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: indexURL.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: metaURL.path))
+    }
+
+    private static func topicVector(for text: String, topics: [String], dimension: Int) -> [Float] {
+        let lower = text.lowercased()
+        var vector = [Float](repeating: 0.01, count: dimension)
+        let block = max(1, dimension / topics.count)
+        for (idx, topic) in topics.enumerated() where lower.contains(topic) {
+            let start = idx * block
+            for d in start..<min(start + block, dimension) {
+                vector[d] += 2.0
+            }
+        }
+        return vector
+    }
 }
 
 private struct SeededRandom {

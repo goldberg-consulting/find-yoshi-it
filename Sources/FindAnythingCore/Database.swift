@@ -29,6 +29,7 @@ final class Database {
     private var statementCache: [String: OpaquePointer] = [:]
     private let maxCachedStatements = 256
     private var cachedHasStatsCounters: Bool?
+    private var cachedHasVectorRevisionTriggers: Bool?
     private var cachedHasFolderFTS: Bool?
 
     init(url: URL, readOnly: Bool = false) throws {
@@ -348,17 +349,63 @@ final class Database {
             CREATE TRIGGER IF NOT EXISTS vectors_stats_insert AFTER INSERT ON vectors BEGIN
                 INSERT INTO vector_model_stats(model,count) VALUES(new.model,1)
                 ON CONFLICT(model) DO UPDATE SET count=count+1;
+                INSERT INTO table_stats(name,count) VALUES('vectors_revision',1)
+                ON CONFLICT(name) DO UPDATE SET count=count+1;
             END;
             CREATE TRIGGER IF NOT EXISTS vectors_stats_delete AFTER DELETE ON vectors BEGIN
                 UPDATE vector_model_stats SET count=MAX(0,count-1) WHERE model=old.model;
+                INSERT INTO table_stats(name,count) VALUES('vectors_revision',1)
+                ON CONFLICT(name) DO UPDATE SET count=count+1;
+                INSERT INTO table_stats(name,count) VALUES('vectors_deletes',1)
+                ON CONFLICT(name) DO UPDATE SET count=count+1;
             END;
-            CREATE TRIGGER IF NOT EXISTS vectors_stats_update AFTER UPDATE OF model ON vectors
-            WHEN old.model<>new.model BEGIN
-                UPDATE vector_model_stats SET count=MAX(0,count-1) WHERE model=old.model;
-                INSERT INTO vector_model_stats(model,count) VALUES(new.model,1)
+            CREATE TRIGGER IF NOT EXISTS vectors_stats_update AFTER UPDATE OF model, vector ON vectors BEGIN
+                UPDATE vector_model_stats SET count=MAX(0,count-1) WHERE model=old.model AND old.model<>new.model;
+                INSERT INTO vector_model_stats(model,count)
+                SELECT new.model, 1 WHERE old.model<>new.model
                 ON CONFLICT(model) DO UPDATE SET count=count+1;
+                INSERT INTO table_stats(name,count) VALUES('vectors_revision',1)
+                ON CONFLICT(name) DO UPDATE SET count=count+1;
+                INSERT INTO table_stats(name,count) VALUES('vectors_deletes',1)
+                ON CONFLICT(name) DO UPDATE SET count=count+1;
             END;
             """)
+        if try rows("SELECT key FROM settings WHERE key='vector-revision-triggers-v1'").isEmpty {
+            try transaction {
+                try execute("DROP TRIGGER IF EXISTS vectors_stats_insert")
+                try execute("DROP TRIGGER IF EXISTS vectors_stats_delete")
+                try execute("DROP TRIGGER IF EXISTS vectors_stats_update")
+                try executeScript("""
+                    CREATE TRIGGER vectors_stats_insert AFTER INSERT ON vectors BEGIN
+                        INSERT INTO vector_model_stats(model,count) VALUES(new.model,1)
+                        ON CONFLICT(model) DO UPDATE SET count=count+1;
+                        INSERT INTO table_stats(name,count) VALUES('vectors_revision',1)
+                        ON CONFLICT(name) DO UPDATE SET count=count+1;
+                    END;
+                    CREATE TRIGGER vectors_stats_delete AFTER DELETE ON vectors BEGIN
+                        UPDATE vector_model_stats SET count=MAX(0,count-1) WHERE model=old.model;
+                        INSERT INTO table_stats(name,count) VALUES('vectors_revision',1)
+                        ON CONFLICT(name) DO UPDATE SET count=count+1;
+                        INSERT INTO table_stats(name,count) VALUES('vectors_deletes',1)
+                        ON CONFLICT(name) DO UPDATE SET count=count+1;
+                    END;
+                    CREATE TRIGGER vectors_stats_update AFTER UPDATE OF model, vector ON vectors BEGIN
+                        UPDATE vector_model_stats SET count=MAX(0,count-1) WHERE model=old.model AND old.model<>new.model;
+                        INSERT INTO vector_model_stats(model,count)
+                        SELECT new.model, 1 WHERE old.model<>new.model
+                        ON CONFLICT(model) DO UPDATE SET count=count+1;
+                        INSERT INTO table_stats(name,count) VALUES('vectors_revision',1)
+                        ON CONFLICT(name) DO UPDATE SET count=count+1;
+                        INSERT INTO table_stats(name,count) VALUES('vectors_deletes',1)
+                        ON CONFLICT(name) DO UPDATE SET count=count+1;
+                    END;
+                    """)
+                try execute("INSERT OR IGNORE INTO table_stats(name,count) VALUES('vectors_revision',0)")
+                try execute("INSERT OR IGNORE INTO table_stats(name,count) VALUES('vectors_deletes',0)")
+                try execute("INSERT OR REPLACE INTO settings(key,value) VALUES('vector-revision-triggers-v1','1')")
+            }
+        }
+        cachedHasVectorRevisionTriggers = true
         if try rows("SELECT key FROM settings WHERE key='stats-counters-v1'").isEmpty {
             try transaction {
                 try execute("DELETE FROM source_stats")
@@ -553,6 +600,19 @@ final class Database {
         }
     }
 
+    func recordTiming(stage: String, milliseconds: Double, rows: Int) {
+        if profiling {
+            queryTimings.append(QueryTiming(stage: stage, milliseconds: milliseconds, rows: rows))
+        }
+    }
+
+    var hasVectorRevisionTriggers: Bool {
+        if let cached = cachedHasVectorRevisionTriggers { return cached }
+        let value = (try? !rows("SELECT key FROM settings WHERE key='vector-revision-triggers-v1'").isEmpty) ?? false
+        cachedHasVectorRevisionTriggers = value
+        return value
+    }
+
     /// Stream packed vectors directly from SQLite. Keep one strongest passage per content,
     /// so long spreadsheets and duplicate locations cannot consume the candidate budget.
     func exactVectorCandidates(_ sql: String, _ arguments: [SQLValue], query: [Float], limit: Int) throws -> [(Int64, Double)] {
@@ -577,6 +637,121 @@ final class Database {
         }
         if profiling { queryTimings.append(QueryTiming(stage: "exact packed vectors", milliseconds: Date().timeIntervalSince(start)*1000, rows: count)) }
         return Array(best.values.sorted { $0.1 == $1.1 ? $0.0 < $1.0 : $0.1 > $1.1 }.prefix(limit))
+    }
+
+    /// Stage-2 exact rescore of ANN candidate passage IDs using stored packed vectors,
+    /// applying source/file filters and keeping one strongest passage per content_id.
+    func rescoreVectorCandidates(
+        passageIDs: [Int64],
+        modelID: String,
+        filterSQL: String,
+        filterArgs: [SQLValue],
+        query: [Float],
+        limit: Int
+    ) throws -> [(Int64, Double)] {
+        guard !passageIDs.isEmpty, !query.isEmpty, limit > 0 else { return [] }
+        let start = Date()
+        let queryNorm = sqrt(query.reduce(0.0) { $0 + Double($1) * Double($1) })
+        guard queryNorm > 0, queryNorm.isFinite else { return [] }
+        var best: [Int64: (Int64, Double)] = [:]
+        var scanned = 0
+        let chunkSize = 400
+        try query.withUnsafeBufferPointer { buffer in
+            var offset = 0
+            while offset < passageIDs.count {
+                let end = min(offset + chunkSize, passageIDs.count)
+                let slice = passageIDs[offset..<end]
+                offset = end
+                let placeholders = slice.map { _ in "?" }.joined(separator: ",")
+                let sql = """
+                    SELECT v.passage_id, p.content_id, v.vector
+                    FROM vectors v
+                    JOIN passages p ON p.id=v.passage_id
+                    WHERE v.model=? AND v.passage_id IN (\(placeholders))
+                      AND EXISTS(
+                          SELECT 1 FROM files f
+                          JOIN sources s ON s.id=f.source_id
+                          WHERE f.content_id=p.content_id
+                            AND \(filterSQL)
+                            AND (s.availability<>'offline' OR s.offline_content=1)
+                      )
+                    """
+                var args: [SQLValue] = [.text(modelID)]
+                args.reserveCapacity(1 + slice.count + filterArgs.count)
+                for id in slice { args.append(.integer(id)) }
+                args.append(contentsOf: filterArgs)
+                let statement = try prepare(sql, args)
+                defer { returnStatement(statement, for: sql) }
+                while true {
+                    let code = sqlite3_step(statement)
+                    if code == SQLITE_DONE { break }
+                    guard code == SQLITE_ROW else { throw error() }
+                    scanned += 1
+                    guard let blob = sqlite3_column_blob(statement, 2) else { continue }
+                    let score = fy_packed_cosine_with_norm(
+                        blob.assumingMemoryBound(to: UInt8.self),
+                        Int(sqlite3_column_bytes(statement, 2)),
+                        buffer.baseAddress,
+                        buffer.count,
+                        queryNorm
+                    )
+                    guard score >= 0.30 else { continue }
+                    let content = sqlite3_column_int64(statement, 1)
+                    if score > (best[content]?.1 ?? -1) {
+                        best[content] = (sqlite3_column_int64(statement, 0), score)
+                    }
+                }
+            }
+        }
+        recordTiming(stage: "vector exact rescore", milliseconds: Date().timeIntervalSince(start) * 1000, rows: scanned)
+        return Array(best.values.sorted { $0.1 == $1.1 ? $0.0 < $1.0 : $0.1 > $1.1 }.prefix(limit))
+    }
+
+    /// Computes cosine similarity directly against stored packed vectors for specific passage IDs.
+    func storedVectorSimilarities(
+        passageIDs: [Int64],
+        modelID: String,
+        query: [Float]
+    ) throws -> [Int64: Double] {
+        guard !passageIDs.isEmpty, !query.isEmpty else { return [:] }
+        let start = Date()
+        let queryNorm = sqrt(query.reduce(0.0) { $0 + Double($1) * Double($1) })
+        guard queryNorm > 0, queryNorm.isFinite else { return [:] }
+        var output: [Int64: Double] = [:]
+        output.reserveCapacity(passageIDs.count)
+        let uniqueIDs = Array(Set(passageIDs))
+        let chunkSize = 400
+        try query.withUnsafeBufferPointer { buffer in
+            var offset = 0
+            while offset < uniqueIDs.count {
+                let end = min(offset + chunkSize, uniqueIDs.count)
+                let slice = uniqueIDs[offset..<end]
+                offset = end
+                let placeholders = slice.map { _ in "?" }.joined(separator: ",")
+                let sql = "SELECT passage_id, vector FROM vectors WHERE model=? AND passage_id IN (\(placeholders))"
+                var args: [SQLValue] = [.text(modelID)]
+                args.reserveCapacity(1 + slice.count)
+                for id in slice { args.append(.integer(id)) }
+                let statement = try prepare(sql, args)
+                defer { returnStatement(statement, for: sql) }
+                while true {
+                    let code = sqlite3_step(statement)
+                    if code == SQLITE_DONE { break }
+                    guard code == SQLITE_ROW else { throw error() }
+                    guard let blob = sqlite3_column_blob(statement, 1) else { continue }
+                    let score = fy_packed_cosine_with_norm(
+                        blob.assumingMemoryBound(to: UInt8.self),
+                        Int(sqlite3_column_bytes(statement, 1)),
+                        buffer.baseAddress,
+                        buffer.count,
+                        queryNorm
+                    )
+                    output[sqlite3_column_int64(statement, 0)] = score
+                }
+            }
+        }
+        recordTiming(stage: "stored vector rerank", milliseconds: Date().timeIntervalSince(start) * 1000, rows: output.count)
+        return output
     }
 
     func withQueryBudget<T>(seconds: Double, _ operation: () throws -> T) throws -> T {

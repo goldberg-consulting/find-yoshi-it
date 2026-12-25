@@ -136,6 +136,19 @@ public final class SemanticEncoder {
         return encode(formatted, query: false)
     }
 
+    /// Encodes multiple document passages in a batch, using batched Core ML inference when backed by BGE.
+    public func encodePassagesBatch(_ items: [(text: String, title: String?)]) -> [[Float]?] {
+        guard !items.isEmpty else { return [] }
+        if let bgeModel, customEncode == nil {
+            let formatted = items.map { Self.formatPassage($0.text, title: $0.title) }
+            return bgeModel.encodeBatch(formatted, query: false).map { raw in
+                guard let raw else { return nil }
+                return Self.normalized(raw)
+            }
+        }
+        return items.map { encodePassage($0.text, title: $0.title) }
+    }
+
     /// Stores a unit vector as a versioned header and one signed byte per dimension.
     /// Uses a per-vector scale; invalid, zero, or oversized vectors return empty data.
     public static func pack(_ vector: [Float]) -> Data {

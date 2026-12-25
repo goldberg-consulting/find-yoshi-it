@@ -44,12 +44,13 @@ encoder = Encoder().eval()
 example = (torch.ones((1, 32), dtype=torch.int32), torch.ones((1, 32), dtype=torch.int32))
 traced = torch.jit.trace(encoder, example)
 converted = ct.convert(traced, inputs=[
-    ct.TensorType(name=name, shape=(1, ct.RangeDim(16, 512, default=32)), dtype=np.int32)
+    ct.TensorType(name=name, shape=(ct.RangeDim(1, 32, default=1), ct.RangeDim(16, 512, default=32)), dtype=np.int32)
     for name in ['input_ids', 'attention_mask']
 ], outputs=[ct.TensorType(name='embedding')], minimum_deployment_target=ct.target.macOS14,
    compute_precision=ct.precision.FLOAT16)
-# Fail the build if conversion corrupts the model. Exercise masked and long input.
-for text in [PREFIX + 'When did I work at Acme?', 'Acme | Engineer | 2019–2022', 'Long document. ' * 250]:
+# Fail the build if conversion corrupts the model. Exercise masked, long, and batched inputs.
+samples = [PREFIX + 'When did I work at Acme?', 'Acme | Engineer | 2019–2022', 'Long document. ' * 250]
+for text in samples:
     inputs = tokenizer(text, return_tensors='np', truncation=True, max_length=512, padding='max_length')
     inputs = {key: inputs[key].astype(np.int32) for key in ['input_ids', 'attention_mask']}
     actual = converted.predict(inputs)['embedding'][0]
@@ -58,6 +59,18 @@ for text in [PREFIX + 'When did I work at Acme?', 'Acme | Engineer | 2019–2022
     cosine = np.dot(actual, expected) / (np.linalg.norm(actual) * np.linalg.norm(expected))
     if not np.isfinite(actual).all() or cosine < .999:
         raise RuntimeError(f'Core ML conversion failed parity check: {cosine}')
+
+batch_inputs = tokenizer(samples, return_tensors='np', truncation=True, max_length=128, padding='max_length')
+batch_inputs = {key: batch_inputs[key].astype(np.int32) for key in ['input_ids', 'attention_mask']}
+actual_batch = converted.predict(batch_inputs)['embedding']
+with torch.no_grad():
+    expected_batch = encoder(*(torch.from_numpy(batch_inputs[key]) for key in batch_inputs)).numpy()
+for row in range(len(samples)):
+    cosine = np.dot(actual_batch[row], expected_batch[row]) / (
+        np.linalg.norm(actual_batch[row]) * np.linalg.norm(expected_batch[row])
+    )
+    if not np.isfinite(actual_batch[row]).all() or cosine < .999:
+        raise RuntimeError(f'Core ML batched conversion failed parity check on row {row}: {cosine}')
 package = out / 'BGE.mlpackage'
 converted.save(str(package))
 subprocess.run(['xcrun', 'coremlcompiler', 'compile', str(package), str(out)], check=True)
