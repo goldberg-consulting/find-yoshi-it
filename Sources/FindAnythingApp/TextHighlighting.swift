@@ -70,14 +70,48 @@ enum SearchHighlight {
         return prefix + String(normalized[startIndex..<endIndex]).trimmingCharacters(in: .whitespaces) + suffix
     }
 
-    /// Highlights matched query terms (>= 2 characters) inside text.
+    /// Highlights matched query terms (>= 2 characters) inside plain text.
     static func highlighted(
         _ text: String,
         query: String,
         fontSize: CGFloat = 12,
         highlightBackground: Bool = true
     ) -> AttributedString {
-        var value = AttributedString(text)
+        applyHighlights(
+            to: AttributedString(text),
+            query: query,
+            fontSize: fontSize,
+            highlightBackground: highlightBackground
+        )
+    }
+
+    /// Highlights matched query terms (>= 2 characters) inside monospaced code text.
+    static func highlightedCode(
+        _ code: String,
+        query: String,
+        fontSize: CGFloat = 11.5,
+        highlightBackground: Bool = true
+    ) -> AttributedString {
+        applyHighlights(
+            to: AttributedString(code),
+            query: query,
+            fontSize: fontSize,
+            design: .monospaced,
+            highlightBackground: highlightBackground
+        )
+    }
+
+    /// Applies query-term match highlighting directly onto an existing AttributedString,
+    /// preserving inline Markdown presentation intents (bold, italic, code, strikethrough) and links.
+    static func applyHighlights(
+        to attributed: AttributedString,
+        query: String,
+        fontSize: CGFloat = 12,
+        baseWeight: Font.Weight = .regular,
+        design: Font.Design = .default,
+        highlightBackground: Bool = true
+    ) -> AttributedString {
+        var value = attributed
         let queryTerms = terms(from: query)
         guard !queryTerms.isEmpty else { return value }
 
@@ -85,10 +119,28 @@ enum SearchHighlight {
             var cursor = value.startIndex
             while cursor < value.endIndex,
                   let range = value[cursor...].range(of: term, options: [.caseInsensitive, .diacriticInsensitive]) {
-                value[range].foregroundColor = Palette.accent
-                value[range].font = .system(size: fontSize, weight: .semibold)
-                if highlightBackground {
-                    value[range].backgroundColor = Palette.accent.opacity(0.14)
+                let subRuns: [(Range<AttributedString.Index>, InlinePresentationIntent?)] = value[range].runs.map {
+                    ($0.range, $0.inlinePresentationIntent)
+                }
+                for (subRange, intent) in subRuns {
+                    let intentSet = intent ?? []
+                    let isInlineCode = intentSet.contains(.code)
+                    let isMonospaced = isInlineCode || design == .monospaced
+                    let isBold = intentSet.contains(.stronglyEmphasized) || baseWeight == .bold
+                    let isItalic = intentSet.contains(.emphasized)
+                    let effectiveSize = isInlineCode ? max(11, fontSize - 0.5) : fontSize
+                    let effectiveWeight: Font.Weight = isBold ? .bold : .semibold
+                    let effectiveDesign: Font.Design = isMonospaced ? .monospaced : design
+
+                    var font = Font.system(size: effectiveSize, weight: effectiveWeight, design: effectiveDesign)
+                    if isItalic {
+                        font = font.italic()
+                    }
+                    value[subRange].foregroundColor = Palette.accent
+                    value[subRange].font = font
+                    if highlightBackground {
+                        value[subRange].backgroundColor = Palette.accent.opacity(0.14)
+                    }
                 }
                 cursor = range.upperBound
             }
