@@ -380,6 +380,63 @@ public enum IgnoreRules {
         "Library/Application Support/pip", "Library/Application Support/uv"
     ]
 
+    /// Toggleable exclusion patterns for Outlook unpacked dumps, calendar invites, email stores, and contact cards.
+    public static let defaultEmailAndCalendarExclusions: [String] = [
+        "com.microsoft.__*",
+        "Library/Mail",
+        "*.ics", "*.ical", "*.ifb", "*.vcs",
+        "*.pst", "*.ost", "*.olm",
+        "*.eml", "*.emlx", "*.msg", "*.mbox", "*.vcf",
+        "*.olk14Message", "*.olk15Message",
+        "*.olk14Event", "*.olk15Event",
+        "*.olk14Contact", "*.olk15Contact",
+        "*.olk14Attachment", "*.olk15Attachment"
+    ]
+
+    /// Toggleable exclusion patterns for macOS OS/system subtrees and system telemetry/metadata files.
+    /// Uses multi-segment macOS paths so personal folders like `Documents/System` or `Documents/Library` stay indexed.
+    public static let defaultMacOSSystemExclusions: [String] = [
+        "System/Library", "System/Volumes", "System/DriverKit", "System/iOSSupport",
+        "System/KernelKit", "System/Cryptexes",
+        "usr/share", "usr/bin", "usr/sbin", "usr/lib", "usr/libexec", "usr/include", "usr/standalone", "usr/local",
+        "private/var", "private/etc",
+        "Library/Audio", "Library/WebServer", "Library/Documentation", "Library/User Template",
+        "Library/Ruby", "Library/Apple", "Library/Updates", "Library/ColorSync",
+        "Library/Extensions", "Library/SystemExtensions", "Library/StagedExtensions",
+        "Library/LaunchDaemons", "Library/LaunchAgents", "Library/Frameworks", "Library/PrivateFrameworks",
+        "Library/Receipts", "Library/CoreMediaIO", "Library/Sandbox", "Library/InstallerSandboxes",
+        "Library/Fonts", "Library/Spotlight",
+        "*.plist", "*.tracev3", "*.madanalytics"
+    ]
+
+    /// Toggleable exclusion patterns for `~/Library` app internals and TinyTeX (preserving `Library/Mobile Documents`).
+    public static let defaultUserLibraryAndTeXExclusions: [String] = [
+        "Library/TinyTeX",
+        "Library/Application Support",
+        "Library/Passes",
+        "Library/Logs",
+        "Library/Containers",
+        "Library/Group Containers",
+        "Library/Daemon Containers",
+        "Library/Biome",
+        "Library/Trial",
+        "Library/Suggestions",
+        "Library/PersonalizationPortrait",
+        "Library/Preferences",
+        "Library/HTTPStorages",
+        "Library/Keychains",
+        "Library/WebKit",
+        "Library/Saved Application State",
+        "Library/Metadata",
+        "Library/Cookies",
+        "Library/Speech",
+        "Library/Spelling",
+        "Library/Assistant",
+        "Library/Intents",
+        "Library/LanguageModeling",
+        "Library/Translation"
+    ]
+
     /// Returns true when a relative path is a virtual system path or its leaf file should be skipped
     /// by unconditional default hygiene rules.
     public static func shouldIgnore(relativePath: String) -> Bool {

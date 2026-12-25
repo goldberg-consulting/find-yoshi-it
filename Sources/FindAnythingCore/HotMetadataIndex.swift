@@ -841,14 +841,19 @@ public final class HotMetadataIndex: @unchecked Sendable {
         let (whereSQL, whereArgs) = fileFilterSQL(request, query: query)
 
         // Empty query: recent files ordered by mtime DESC via files_recent index (< 1 ms).
+        // Excludes unsupported files and corrupt future timestamps (e.g. 2047-12-31 calendar exports)
+        // so stale unsupported stubs cannot pin themselves to the top of Recently Indexed.
         if query.isEmpty {
             let cap = max(limit * 2, 40)
+            let maxReasonableMtime = Date().timeIntervalSince1970 + 86_400
             let rows = try db.rows("""
                 SELECT \(columns) FROM files f JOIN sources s ON s.id=f.source_id
                 WHERE \(whereSQL)
+                  AND f.status != 'unsupported'
+                  AND f.mtime <= ?
                 ORDER BY f.mtime DESC, f.id ASC
                 LIMIT ?
-                """, whereArgs + [.integer(Int64(cap))])
+                """, whereArgs + [.real(maxReasonableMtime), .integer(Int64(cap))])
             var candidates: [HotCandidate] = []
             candidates.reserveCapacity(rows.count)
             for row in rows {

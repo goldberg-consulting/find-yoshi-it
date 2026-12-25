@@ -478,4 +478,133 @@ final class IgnoreRulesTests: XCTestCase {
         XCTAssertEqual(migratedDefault, SourceRecord.defaultExclusions)
         XCTAssertEqual(preservedCustom, customExclusions)
     }
+
+    func test_exclusionPresets_toggleOnAndOffCleanlyAndMatchOutlookSystemAndLibraryPaths() {
+        var exclusions = SourceRecord.defaultExclusions
+        for preset in ExclusionPreset.allCases {
+            XCTAssertTrue(preset.isEnabled(in: exclusions), "Expected preset '\(preset.rawValue)' to be enabled by default")
+        }
+
+        // Outlook dumps, calendar invites, email archives, macOS system subtrees, and ~/Library internals are excluded by default.
+        let defaultExcluded = [
+            "Desktop/dump/com.microsoft.__Messages/Inbox/com.microsoft.__Attachments/abc@google.com.ics",
+            "Desktop/dump/com.microsoft.__Messages/Inbox/message_001.xml",
+            "Desktop/dump/com.microsoft.__Messages/Inbox/com.microsoft.__Attachments/foo@google.com_0000",
+            "Mail/archive.pst",
+            "Mail/export.eml",
+            "Mail/export.MBOX",
+            "Mail/contact.vcf",
+            "Mail/invite.ICS",
+            "System/Library/CoreServices/Finder.app/Contents/Info.plist",
+            "System/Volumes/Data/something.txt",
+            "usr/share/man/man1/ls.1",
+            "private/var/db/diagnostics/Persist/0001.tracev3",
+            "private/var/db/mediaanalysis/report.madanalytics",
+            "Library/Audio/Plug-Ins/Components/synth.txt",
+            "Users/eli/Library/TinyTeX/texmf-dist/tex/latex/base/article.cls",
+            "Users/eli/Library/Application Support/SomeApp/state.json",
+            "Users/eli/Library/Logs/app.log",
+            "Users/eli/Library/Preferences/com.apple.finder.plist"
+        ]
+        for path in defaultExcluded {
+            XCTAssertTrue(
+                SearchPresentation.isExcluded(path, patterns: exclusions),
+                "Expected '\(path)' to be excluded by default presets"
+            )
+        }
+
+        // iCloud Drive (Mobile Documents), personal System/Library folders, and Cursor/Codex transcripts stay indexed.
+        let mustRemainIndexed = [
+            "Users/eli/Library/Mobile Documents/com~apple~CloudDocs/Notes/plan.md",
+            "Documents/System/architecture.md",
+            "Documents/Library/reading-list.pdf",
+            "Users/eli/.cursor/agents/swift-developer.md",
+            "Users/eli/.cursor/rules/style.mdc",
+            "Users/eli/.codex/sessions/2026/10/01/rollout-transcript.jsonl"
+        ]
+        for path in mustRemainIndexed {
+            XCTAssertFalse(
+                SearchPresentation.isExcluded(path, patterns: exclusions),
+                "Did not expect '\(path)' to be excluded by default presets"
+            )
+        }
+
+        // Turning off Email & Calendar re-enables email/calendar files without affecting other presets or custom patterns.
+        exclusions.append("my-custom-folder")
+        ExclusionPreset.emailAndCalendar.setEnabled(false, in: &exclusions)
+        XCTAssertFalse(ExclusionPreset.emailAndCalendar.isEnabled(in: exclusions))
+        XCTAssertTrue(ExclusionPreset.computationalInstallables.isEnabled(in: exclusions))
+        XCTAssertTrue(ExclusionPreset.macOSSystem.isEnabled(in: exclusions))
+        XCTAssertTrue(ExclusionPreset.userLibraryAndTeX.isEnabled(in: exclusions))
+        XCTAssertTrue(exclusions.contains("my-custom-folder"))
+        XCTAssertFalse(SearchPresentation.isExcluded("Mail/export.eml", patterns: exclusions))
+        XCTAssertFalse(SearchPresentation.isExcluded("Mail/invite.ics", patterns: exclusions))
+        XCTAssertTrue(SearchPresentation.isExcluded("Users/eli/Library/TinyTeX/pkg.sty", patterns: exclusions))
+
+        // Turning Email & Calendar back on restores it cleanly.
+        ExclusionPreset.emailAndCalendar.setEnabled(true, in: &exclusions)
+        XCTAssertTrue(ExclusionPreset.emailAndCalendar.isEnabled(in: exclusions))
+        XCTAssertTrue(SearchPresentation.isExcluded("Mail/export.eml", patterns: exclusions))
+        XCTAssertTrue(SearchPresentation.isExcluded("Mail/invite.ics", patterns: exclusions))
+    }
+
+    func test_databaseMigrationV3_upgradesV2DefaultExclusionsWhilePreservingCustomExclusions() throws {
+        let workspace = FileManager.default.temporaryDirectory.appendingPathComponent("ExclusionMigV3-\(UUID().uuidString)", isDirectory: true)
+        let indexURL = workspace.appendingPathComponent("index/catalog.sqlite")
+        try FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: workspace) }
+
+        let v2Defaults = [".git", ".hg", ".svn", "target", ".build"] + IgnoreRules.defaultInstallableDirectoryExclusions + [".DS_Store"]
+        let customExclusions = [".git", "my-only-rule"]
+
+        do {
+            let db = try Database(url: indexURL)
+            let v2JSON = String(decoding: try JSONEncoder().encode(v2Defaults), as: UTF8.self)
+            let customJSON = String(decoding: try JSONEncoder().encode(customExclusions), as: UTF8.self)
+            try db.transaction {
+                try db.execute("DELETE FROM settings WHERE key='default-pruned-dirs-v3'")
+                try db.execute("INSERT INTO sources(id,name,path,kind,availability,exclusions,identity) VALUES('src-v2','V2','/tmp/a','local','online',?,'src-v2')", [.text(v2JSON)])
+                try db.execute("INSERT INTO sources(id,name,path,kind,availability,exclusions,identity) VALUES('src-custom','Custom','/tmp/b','local','online',?,'src-custom')", [.text(customJSON)])
+            }
+        }
+
+        let reopened = try Database(url: indexURL)
+        let v2Row = try reopened.rows("SELECT exclusions FROM sources WHERE id='src-v2'").first!
+        let customRow = try reopened.rows("SELECT exclusions FROM sources WHERE id='src-custom'").first!
+        let migratedV2 = try JSONDecoder().decode([String].self, from: Data(v2Row.string("exclusions").utf8))
+        let preservedCustom = try JSONDecoder().decode([String].self, from: Data(customRow.string("exclusions").utf8))
+
+        XCTAssertEqual(migratedV2, SourceRecord.defaultExclusions)
+        XCTAssertEqual(preservedCustom, customExclusions)
+    }
+
+    func test_recentlyIndexed_excludesUnsupportedFilesAndCorruptFutureTimestamps() async throws {
+        let workspace = FileManager.default.temporaryDirectory.appendingPathComponent("RecentFix-\(UUID().uuidString)", isDirectory: true)
+        let sourceDir = workspace.appendingPathComponent("docs", isDirectory: true)
+        let indexURL = workspace.appendingPathComponent("index/catalog.sqlite")
+        try FileManager.default.createDirectory(at: sourceDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: workspace) }
+
+        let normalURL = sourceDir.appendingPathComponent("normal.md")
+        let futureDocURL = sourceDir.appendingPathComponent("future-corrupt.md")
+        let unsupportedURL = sourceDir.appendingPathComponent("stale-stub.bin")
+        try Data("Normal recent note".utf8).write(to: normalURL)
+        try Data("Corrupt future dated note".utf8).write(to: futureDocURL)
+        try Data([0x00, 0x01, 0x02, 0x03]).write(to: unsupportedURL)
+
+        // Pin future-corrupt.md to 2047-12-31 like corrupt Outlook .ics exports.
+        let futureDate = Date(timeIntervalSince1970: 2_461_363_200)
+        try FileManager.default.setAttributes([.modificationDate: futureDate], ofItemAtPath: futureDocURL.path)
+
+        let engine = try SearchEngine(databaseURL: indexURL)
+        let source = try await engine.addSource(url: sourceDir)
+        try await engine.scan(sourceID: source.id)
+
+        let recent = try await engine.search(SearchRequest(query: ""))
+        XCTAssertEqual(recent.map(\.filename), ["normal.md"])
+
+        // Future-dated normal text files remain searchable when explicitly queried.
+        let explicit = try await engine.search(SearchRequest(query: "Corrupt future dated note", mode: .exact))
+        XCTAssertEqual(explicit.map(\.filename), ["future-corrupt.md"])
+    }
 }

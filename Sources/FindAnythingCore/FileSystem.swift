@@ -105,9 +105,9 @@ struct ExclusionMatcher: Sendable {
 
     func matchesSingleName(_ name: String, isKnownDirectory: Bool = false) -> Bool {
         if exactNames.contains(name) { return true }
-        for glob in globNames where fnmatch(glob, name, 0) == 0 { return true }
+        for glob in globNames where fnmatch(glob, name, FNM_CASEFOLD) == 0 { return true }
         if !directoryOnlyGlobNames.isEmpty && (isKnownDirectory || Self.looksLikeDirectoryName(name)) {
-            for glob in directoryOnlyGlobNames where fnmatch(glob, name, 0) == 0 { return true }
+            for glob in directoryOnlyGlobNames where fnmatch(glob, name, FNM_CASEFOLD) == 0 { return true }
         }
         return false
     }
