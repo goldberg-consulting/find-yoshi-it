@@ -225,4 +225,155 @@ final class SearchPerformanceTests: XCTestCase {
         let folders = try await engine.searchFolders(SearchRequest(query: "Reports", mode: .names))
         XCTAssertEqual(folders.map(\.filename), ["Reports"])
     }
+
+    func testStatisticsAndSourceCountsUseCounterTablesWithoutFullTableScans() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).resolvingSymlinksInPath()
+        let folder = root.appendingPathComponent("docs", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder.appendingPathComponent("sub"), withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        try Data("Alpha content for stats.".utf8).write(to: folder.appendingPathComponent("alpha.md"))
+        try Data("Beta content for stats.".utf8).write(to: folder.appendingPathComponent("sub/beta.md"))
+        try Data("binary".utf8).write(to: folder.appendingPathComponent("sub/raw.custom"))
+
+        let dbURL = root.appendingPathComponent("index.sqlite")
+        let modelA = "test-model-a"
+        let modelB = "test-model-b"
+        let encoderA = SemanticEncoder(backend: .appleNLEmbedding, modelID: modelA, dimension: 8, modelDescription: "Model A") { _, _ in
+            [1, 0, 0, 0, 0, 0, 0, 0]
+        }
+        let engine = try SearchEngine(
+            databaseURL: dbURL,
+            encoder: encoderA,
+            embeddingWorkers: EmbeddingWorkers(workerCount: 1, encoderFactory: { encoderA })
+        )
+        let source = try await engine.addSource(url: folder)
+        try await engine.scan(sourceID: source.id)
+
+        let db = try Database(url: dbURL)
+        func assertCountsMatchExactSQL(expectedModel: String, file: StaticString = #filePath, line: UInt = #line) async throws {
+            let stats = try await engine.statistics()
+            let exactFiles = Int(try db.rows("SELECT COUNT(*) AS n FROM files").first?.int("n") ?? -1)
+            let exactPassages = Int(try db.rows("SELECT COUNT(*) AS n FROM passages").first?.int("n") ?? -1)
+            let exactVectors = Int(try db.rows("SELECT COUNT(*) AS n FROM vectors WHERE model=?", [.text(expectedModel)]).first?.int("n") ?? -1)
+            XCTAssertEqual(stats.files, exactFiles, file: file, line: line)
+            XCTAssertEqual(stats.passages, exactPassages, file: file, line: line)
+            XCTAssertEqual(stats.vectors, exactVectors, file: file, line: line)
+
+            let sources = try await engine.sources(includeCounts: true)
+            let src = try XCTUnwrap(sources.first, file: file, line: line)
+            XCTAssertEqual(src.fileCount, exactFiles, file: file, line: line)
+            let exactIndexed = Int(try db.rows("SELECT COUNT(*) AS n FROM files WHERE status IN ('indexed','partial','needsOCR')").first?.int("n") ?? -1)
+            let exactUnsupported = Int(try db.rows("SELECT COUNT(*) AS n FROM files WHERE status='unsupported'").first?.int("n") ?? -1)
+            XCTAssertEqual(src.indexedCount, exactIndexed, file: file, line: line)
+            XCTAssertEqual(src.unsupportedCount, exactUnsupported, file: file, line: line)
+        }
+
+        try await assertCountsMatchExactSQL(expectedModel: modelA)
+
+        // Verify EXPLAIN QUERY PLAN for stats & source counts does NOT scan files, passages, or vectors.
+        let statsPlan = try db.rows("""
+            EXPLAIN QUERY PLAN
+            SELECT
+                COALESCE((SELECT SUM(total) FROM source_stats), 0) AS files,
+                COALESCE((SELECT count FROM table_stats WHERE name='passages'), 0) AS passages,
+                COALESCE((SELECT count FROM vector_model_stats WHERE model=?), 0) AS vectors
+            """, [.text(modelA)]).map { $0.string("detail") }.joined(separator: " ")
+        XCTAssertFalse(statsPlan.contains("SCAN files"), "statistics() must not scan files: \(statsPlan)")
+        XCTAssertFalse(statsPlan.contains("SCAN passages"), "statistics() must not scan passages: \(statsPlan)")
+        XCTAssertFalse(statsPlan.contains("SCAN vectors"), "statistics() must not scan vectors: \(statsPlan)")
+
+        let sourcePlan = try db.rows("""
+            EXPLAIN QUERY PLAN
+            SELECT s.*, COALESCE(st.total,0) AS files FROM sources s
+            LEFT JOIN source_stats st ON st.source_id=s.id
+            ORDER BY s.name COLLATE NOCASE
+            """).map { $0.string("detail") }.joined(separator: " ")
+        XCTAssertFalse(sourcePlan.contains("SCAN files"), "sources(includeCounts: true) must not scan files: \(sourcePlan)")
+
+        // Model update on vectors keeps vector_model_stats exact.
+        try db.execute("UPDATE vectors SET model=?", [.text(modelB)])
+        try await assertCountsMatchExactSQL(expectedModel: modelA)
+        let modelBCount = try db.rows("SELECT count FROM vector_model_stats WHERE model=?", [.text(modelB)]).first?.int("count")
+        XCTAssertEqual(modelBCount, 2)
+
+        // Deleting a file + orphan content cascades passage & vector counts cleanly.
+        try FileManager.default.removeItem(at: folder.appendingPathComponent("alpha.md"))
+        try await engine.scan(sourceID: source.id)
+        try await assertCountsMatchExactSQL(expectedModel: modelA)
+
+        // Verify legacy DB migration rebuilds stats counters and folder FTS cleanly on reopen.
+        try db.execute("DELETE FROM source_stats")
+        try db.execute("DELETE FROM table_stats")
+        try db.execute("DELETE FROM vector_model_stats")
+        try db.execute("DELETE FROM settings WHERE key IN ('stats-counters-v1','folder-fts-v1')")
+        let reopened = try SearchEngine(databaseURL: dbURL, encoder: encoderA)
+        let rebuiltStats = try await reopened.statistics()
+        XCTAssertEqual(rebuiltStats.files, 2)
+        XCTAssertEqual(rebuiltStats.passages, 1)
+        let rebuiltFolders = try await reopened.searchFolders(SearchRequest(query: "sub", mode: .names))
+        XCTAssertEqual(rebuiltFolders.map(\.filename), ["sub"])
+    }
+
+    func testFastFilenameAndFolderSearchRespectTaskCancellation() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).resolvingSymlinksInPath()
+        let folder = root.appendingPathComponent("docs", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder.appendingPathComponent("CVs"), withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try Data("CV body".utf8).write(to: folder.appendingPathComponent("CVs/eli-goldberg-cv.md"))
+
+        let engine = try SearchEngine(databaseURL: root.appendingPathComponent("index.sqlite"))
+        let source = try await engine.addSource(url: folder)
+        try await engine.discover(sourceID: source.id)
+
+        let task = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            let fastNames = engine.searchNamesFast(SearchRequest(query: "goldberg cv", mode: .names))
+            let fastFolders = engine.searchFoldersFast(SearchRequest(query: "CVs", mode: .names))
+            XCTAssertTrue(fastNames.isEmpty)
+            XCTAssertTrue(fastFolders.isEmpty)
+            do {
+                _ = try await engine.search(SearchRequest(query: "goldberg cv", mode: .names))
+                XCTFail("Expected CancellationError")
+            } catch {
+                XCTAssertTrue(error is CancellationError)
+            }
+        }
+        await task.value
+    }
+
+    func testSemanticSearchShortCircuitsWhenNoVectorsMatchActiveModel() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).resolvingSymlinksInPath()
+        let folder = root.appendingPathComponent("docs", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try Data("Sample passage for legacy vector.".utf8).write(to: folder.appendingPathComponent("note.md"))
+
+        let dbURL = root.appendingPathComponent("index.sqlite")
+        let legacyEncoder = SemanticEncoder(
+            backend: .appleNLEmbedding,
+            modelID: "apple-nl-sentence-en-r1-d8-Version 26.5",
+            dimension: 8,
+            modelDescription: "Legacy"
+        ) { _, _ in [1, 0, 0, 0, 0, 0, 0, 0] }
+        let legacyEngine = try SearchEngine(
+            databaseURL: dbURL,
+            encoder: legacyEncoder,
+            embeddingWorkers: EmbeddingWorkers(workerCount: 1, encoderFactory: { legacyEncoder })
+        )
+        let source = try await legacyEngine.addSource(url: folder)
+        try await legacyEngine.scan(sourceID: source.id)
+
+        let activeEncoder = SemanticEncoder(
+            backend: .appleNLEmbedding,
+            modelID: "apple-nl-sentence-en-r1-d8-title-v1",
+            dimension: 8,
+            modelDescription: "Current"
+        ) { _, _ in [1, 0, 0, 0, 0, 0, 0, 0] }
+        let activeEngine = try SearchEngine(databaseURL: dbURL, readOnly: true, encoder: activeEncoder)
+        let stats = try await activeEngine.statistics()
+        XCTAssertEqual(stats.vectors, 0)
+        let hits = try await activeEngine.search(SearchRequest(query: "sample passage", mode: .semantic))
+        XCTAssertTrue(hits.isEmpty)
+    }
 }

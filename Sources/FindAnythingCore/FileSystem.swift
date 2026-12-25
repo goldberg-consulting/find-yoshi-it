@@ -141,12 +141,23 @@ enum LocalFiles {
         return try buildDirectoryEntries(urls, keys: keys, excluding: matcher, relativePrefix: relativePrefix)
     }
 
-    static func listRespectingNoIndex(_ directory: URL, root: URL, excluding matcher: ExclusionMatcher, relativePrefix: String) throws -> [DirectoryEntry]? {
-        if IgnoreRules.hasNoIndexAncestor(relativePath: relativePrefix, root: root) { return nil }
+    static func listRespectingNoIndex(
+        _ directory: URL,
+        root: URL,
+        excluding matcher: ExclusionMatcher,
+        relativePrefix: String,
+        noIndexCache: NoIndexDirectoryCache? = nil
+    ) throws -> [DirectoryEntry]? {
+        if IgnoreRules.isSkippedSystemPath(relativePrefix) || IgnoreRules.isSkippedSystemPath(directory.path) {
+            return nil
+        }
+        if IgnoreRules.hasNoIndexAncestor(relativePath: relativePrefix, root: root, cache: noIndexCache) { return nil }
         guard directory.resolvingSymlinksInPath().path == directory.standardizedFileURL.path else { throw DatabaseError(message:"A folder was redirected through a symbolic link. It was not scanned.") }
         let keys: Set<URLResourceKey> = [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey, .attributeModificationDateKey]
         let urls = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: Array(keys))
-        if IgnoreRules.containsNoIndexMarker(entryNames: urls.map { $0.lastPathComponent }) { return nil }
+        let hasMarker = IgnoreRules.containsNoIndexMarker(entryNames: urls.map { $0.lastPathComponent })
+        noIndexCache?.record(relativePath: relativePrefix, hasMarker: hasMarker)
+        if hasMarker { return nil }
         return try buildDirectoryEntries(urls, keys: keys, excluding: matcher, relativePrefix: relativePrefix)
     }
 
@@ -155,6 +166,7 @@ enum LocalFiles {
         entries.reserveCapacity(urls.count)
         for url in urls {
             let name = url.lastPathComponent
+            if IgnoreRules.skippedSystemDirectoryNames.contains(name) { continue }
             if let matcher {
                 let relative = relativePrefix.isEmpty ? name : relativePrefix + "/" + name
                 if matcher.matchesChild(name: name, relativePath: relative) { continue }

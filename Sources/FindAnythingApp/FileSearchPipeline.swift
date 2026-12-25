@@ -15,10 +15,27 @@ struct FileSearchPipeline {
         if request.includesFolders {
             let files = matches.values.filter { !$0.isFolder && !SearchPresentation.isDependencyPath($0.path) }
             let parents = Dictionary(grouping: files) { ($0.path as NSString).deletingLastPathComponent }
-            for (path, children) in parents where children.count >= 3 && path != request.folderPath && path != "/" {
-                guard let first = children.first, matches[path]?.isFolder != false else { continue }
-                candidates[path] = .folder(path: path, sourceID: first.sourceID, sourceName: first.sourceName,
-                                           availability: first.availability, named: matches[path] != nil, count: children.count)
+            for (path, children) in parents where path != request.folderPath && path != "/" && !path.isEmpty {
+                let existing = matches[path]
+                guard let first = children.first, existing?.isFolder != false else { continue }
+                let folderName = (path as NSString).lastPathComponent
+                let leafMatchesQuery = SearchQueryPlan.folderNameMatchesQuery(folderName, query: request.query)
+                let shouldSurface = children.count >= 3 || existing != nil || leafMatchesQuery
+                guard shouldSurface else { continue }
+                let named = existing?.nameMatched == true
+                    || (leafMatchesQuery && SearchQueryPlan.folderAndChildrenCoverQuery(
+                        folderName: folderName,
+                        childNames: children.map(\.filename),
+                        query: request.query
+                    ))
+                candidates[path] = .folder(
+                    path: path,
+                    sourceID: first.sourceID,
+                    sourceName: first.sourceName,
+                    availability: first.availability,
+                    named: named,
+                    count: children.count
+                )
             }
         }
         return Array(candidates.values.sorted {
@@ -30,8 +47,10 @@ struct FileSearchPipeline {
     }
 
     func search(_ request: SearchRequest, onUpdate: (([SearchResult]) -> Void)? = nil) async throws -> [SearchResult] {
+        let hasQueryText = !request.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         return try await withThrowingTaskGroup(of: ([SearchResult], Bool).self) { group in
-            if request.mode != .semantic {
+            let runsNamesChannel = request.mode != .semantic
+            if runsNamesChannel {
                 var fast = request
                 fast.namesOnly = true
                 let fastRequest = fast
@@ -41,8 +60,13 @@ struct FileSearchPipeline {
                 group.addTask { ((try? await names(fastRequest)) ?? [], false) }
                 group.addTask { ((try? await metadata(request)) ?? [], false) }
             }
+            var contentReq = request
+            if runsNamesChannel && !request.namesOnly && hasQueryText {
+                contentReq.contentOnly = true
+            }
+            let finalContentRequest = contentReq
             group.addTask {
-                do { return (try await content(request), false) }
+                do { return (try await content(finalContentRequest), false) }
                 catch SearchInterruption.timedOut { return ([], true) }
             }
             var timedOut = false
@@ -54,11 +78,20 @@ struct FileSearchPipeline {
                 for item in batch {
                     if let existing = combined[item.path] {
                         var best = existing
-                        if item.fileID > 0 && (existing.fileID < 0 || item.passages.count > existing.passages.count) { best = item }
+                        if item.fileID > 0 && (existing.fileID < 0 || item.passages.count > existing.passages.count) {
+                            best = item
+                        }
                         best.nameMatched = existing.nameMatched || item.nameMatched
-                        best.score = max(existing.score, item.score)
+                        if existing.fileID > 0 && item.fileID > 0 && !existing.isFolder && !item.isFolder && existing.matchKind != item.matchKind {
+                            best.score = existing.score + item.score
+                            best.matchKind = "Hybrid match"
+                        } else {
+                            best.score = max(existing.score, item.score)
+                        }
                         combined[item.path] = best
-                    } else { combined[item.path] = item }
+                    } else {
+                        combined[item.path] = item
+                    }
                 }
                 ranked = rank(combined, request: request)
                 onUpdate?(ranked)

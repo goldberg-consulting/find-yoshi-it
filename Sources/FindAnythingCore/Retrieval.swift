@@ -18,13 +18,14 @@ extension SearchEngine {
             && hasEmbedding
     }
 
-    /// Lock-free in-memory filename/path search for shared-hot-index readers.
-    /// Runs completely outside SearchEngine's actor and SQLite locks.
+    /// Non-blocking FTS5-backed filename/path search using pooled read-only WAL connections.
+    /// Runs outside SearchEngine's writer actor and respects Task cancellation + query budget.
     public nonisolated func searchNamesFast(_ request: SearchRequest) -> [SearchResult] {
+        guard !Task.isCancelled else { return [] }
         var fastRequest = request
         fastRequest.namesOnly = true
         let limit = max(1, min(100, fastRequest.limit))
-        let hot = hotIndex.searchFiles(fastRequest)
+        guard let hot = try? hotIndex.searchFiles(fastRequest) else { return [] }
         return verifyFastCandidates(hot.candidates, limit: limit)
     }
 
@@ -36,8 +37,10 @@ extension SearchEngine {
         var liveChecks = 0
 
         for candidate in candidates {
+            if Task.isCancelled { return [] }
             var result = candidate.result
             if result.availability != .offline && candidate.sourceKind != .network
+                && !HotMetadataIndex.isSlowOrRemotePath(result.path)
                 && verified.count < visibleCap && liveChecks < Self.maxLiveVerificationChecks {
                 if !hotIndex.isPathCachedValid(result.path) {
                     liveChecks += 1
@@ -83,20 +86,19 @@ extension SearchEngine {
         try syncHotIndexIfNeeded()
 
         if query.isEmpty {
-            let hot = hotIndex.searchFiles(request)
+            let hot = try hotIndex.searchFiles(request, using: database)
             return try verifyAndHydrate(hot.candidates, includePreview: !request.namesOnly, limit: limit)
         }
 
-        // Fast path: names-only queries run entirely against the in-memory hot metadata index (sub-5ms, zero SQL).
+        // Fast path: names-only queries run via indexed file_fts / file_name_grams without passage scans.
         if request.namesOnly && request.mode != .semantic {
-            let hot = hotIndex.searchFiles(request)
+            let hot = try hotIndex.searchFiles(request, using: database)
             return try verifyAndHydrate(hot.candidates, includePreview: false, limit: limit)
         }
 
         var matches: [Int64: SearchResult] = [:]
         var sourceKinds: [Int64: SourceKind] = [:]
         var channelScores: [Int64: [String: Double]] = [:]
-        var partialNameHits = Set<Int64>()
         var contentMatchedIDs = Set<Int64>()
 
         func merge(_ value: SearchResult, sourceKind: SourceKind, score: Double, kind: String, promotesName: Bool = false) {
@@ -133,26 +135,32 @@ extension SearchEngine {
         let isMultiWord = canExpand && plan.groups.count > 1
 
         if request.mode != .semantic {
-            // Pull unstarved filename & path candidates across all categories in one in-memory pass (< 2ms).
-            let hot = hotIndex.searchFiles(request)
-            partialNameHits = hot.partialNameHitIDs
-            for item in hot.candidates {
-                merge(
-                    item.result,
-                    sourceKind: item.sourceKind,
-                    score: item.result.score,
-                    kind: item.result.matchKind,
-                    promotesName: item.result.nameMatched
-                )
+            // Skip duplicate filename FTS pass when FileSearchPipeline already runs the dedicated names channel.
+            if !request.contentOnly {
+                let hot = try hotIndex.searchFiles(request, using: database)
+                for item in hot.candidates {
+                    merge(
+                        item.result,
+                        sourceKind: item.sourceKind,
+                        score: item.result.score,
+                        kind: item.result.matchKind,
+                        promotesName: item.result.nameMatched
+                    )
+                }
             }
 
             let expression = canExpand ? plan.expression() : lexicalExpression(query, phrase: request.mode == .exact)
             if !expression.isEmpty && !request.namesOnly {
                 let (contentFilters, contentArgs) = filter(contentRequest)
-                // Cover all meaningful concepts first, then add a broader partial-match pool with a clear score gap.
+                // Cover all meaningful concepts first, then add a broader partial-match pool only if needed.
                 let expressions = isMultiWord ? [plan.expression(allTerms: true), expression] : [expression]
                 let perCategoryLimit = Int64(max(limit * 3, 180))
+                let sufficientAllTermHits = max(limit, 40)
                 for (channel, candidateExpression) in expressions.enumerated() {
+                    if channel > 0 && contentMatchedIDs.count >= sufficientAllTermHits {
+                        break
+                    }
+                    try Task.checkCancellation()
                     let passages: [SQLRow]
                     if request.category == .all {
                         // Single-pass query partitioned by is_document so neither documents nor other files can starve each other.
@@ -203,10 +211,12 @@ extension SearchEngine {
 
         // Promote multi-word candidates whose filename + matched passage together cover all query concepts.
         if isMultiWord {
-            for fileID in partialNameHits where contentMatchedIDs.contains(fileID) {
-                if var item = matches[fileID], !item.nameMatched {
+            let foldedGroups = plan.foldedGroups
+            for fileID in contentMatchedIDs {
+                if var item = matches[fileID], !item.nameMatched,
+                   SearchQueryPlan.countGroupHits(rawText: item.filename, foldedGroups: foldedGroups) > 0 {
                     let combinedText = item.filename + " " + item.passages.map(\.text).joined(separator: " ")
-                    if coversAllTermGroups(combinedText, groups: plan.groups) {
+                    if coversAllTermGroups(combinedText, groups: foldedGroups) {
                         item.nameMatched = true
                         item.score += 0.08
                         matches[fileID] = item
@@ -257,8 +267,15 @@ extension SearchEngine {
         try database.withQueryBudget(seconds: 5) { try retrieveRelated(fileID: fileID) }
     }
 
+    private func hasVectorsForCurrentModel() throws -> Bool {
+        guard database.hasStatsCounters else { return true }
+        let count = try database.rows("SELECT count FROM vector_model_stats WHERE model=?", [.text(encoder.modelID)]).first?.int("count") ?? 0
+        return count > 0
+    }
+
     private func retrieveRelated(fileID: Int64) throws -> [SearchResult] {
         guard encoder.isAvailable,
+              try hasVectorsForCurrentModel(),
               let row = try database.rows("SELECT \(resultColumns) FROM \(joins) WHERE f.id=? AND f.status<>'denied'", [.integer(fileID)]).first,
               let candidate = buildCandidate(row),
               let value = try verifyCandidate(candidate.result, sourceKind: candidate.sourceKind, bypassCache: true),
@@ -277,6 +294,7 @@ extension SearchEngine {
     }
 
     private func semanticCandidates(_ vector: [Float], request: SearchRequest) throws -> [(HotCandidate, Double)] {
+        guard try hasVectorsForCurrentModel() else { return [] }
         let (filters, args) = filter(request)
         let ranked = try database.exactVectorCandidates("""
             SELECT v.passage_id,p.content_id,v.vector
@@ -414,9 +432,10 @@ extension SearchEngine {
         bypassCache: Bool = false
     ) throws -> SearchResult? {
         var result = candidate
-        // Skip synchronous realpath/access syscalls on NAS mounts during search to avoid network stalls;
+        // Skip synchronous realpath/access syscalls on NAS mounts and remote/FileProvider paths during search;
         // preview/open still verify directly when bypassCache is true.
-        let shouldCheckFS = result.availability != .offline && (bypassCache || sourceKind != .network)
+        let shouldCheckFS = result.availability != .offline
+            && (bypassCache || (sourceKind != .network && !HotMetadataIndex.isSlowOrRemotePath(result.path)))
         if shouldCheckFS {
             let cachedOK = !bypassCache && hotIndex.isPathCachedValid(result.path)
             if !cachedOK {
@@ -473,6 +492,7 @@ extension SearchEngine {
         for candidate in candidates {
             let shouldVerifyLive = candidate.result.availability != .offline
                 && candidate.sourceKind != .network
+                && !HotMetadataIndex.isSlowOrRemotePath(candidate.result.path)
                 && verified.count < visibleCap
                 && liveChecks < Self.maxLiveVerificationChecks
             if shouldVerifyLive {

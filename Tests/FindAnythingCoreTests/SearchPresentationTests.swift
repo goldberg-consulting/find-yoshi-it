@@ -268,4 +268,76 @@ final class SearchPresentationTests: XCTestCase {
         for ext in ["md", "DOCX", "pptx", "pdf", "xlsx", "pages", "txt"] { XCTAssertTrue(SearchPresentation.isDocument(extension: ext)) }
         for ext in ["swift", "py", "node", "so", "json", "png"] { XCTAssertFalse(SearchPresentation.isDocument(extension: ext)) }
     }
+
+    func testGoldbergCVMatchesHyphenatedRecentCVAheadOfOldSpaceSeparatedBackups() async throws {
+        try write("Desktop/Hiring Background/eli-goldberg-cv.pdf", text: "Recent PDF CV")
+        try write("goldberg-cv/eli-goldberg-cv.md", text: "Recent markdown CV")
+        try write("Eli's Drive/CVs/20250201 - Goldberg CV.pdf", text: "2025 CV")
+        try write("Backups/2022.2.24 - Goldberg CV.docx", text: "2022 CV backup")
+        try write("Archives/EliGoldbergCV.pdf", text: "CamelCase CV")
+
+        let now = Date()
+        let dates: [(String, TimeInterval)] = [
+            ("Desktop/Hiring Background/eli-goldberg-cv.pdf", -86_400),          // 1 day ago
+            ("goldberg-cv/eli-goldberg-cv.md", -10 * 86_400),                    // 10 days ago
+            ("Eli's Drive/CVs/20250201 - Goldberg CV.pdf", -540 * 86_400),       // ~1.5 years ago
+            ("Backups/2022.2.24 - Goldberg CV.docx", -1460 * 86_400),            // ~4 years ago
+            ("Archives/EliGoldbergCV.pdf", -900 * 86_400)                        // ~2.5 years ago
+        ]
+        for (rel, offset) in dates {
+            let fileURL = folder.appendingPathComponent(rel)
+            try FileManager.default.setAttributes([.modificationDate: now.addingTimeInterval(offset)], ofItemAtPath: fileURL.path)
+        }
+
+        let engine = try await indexed()
+        let fast = engine.searchNamesFast(SearchRequest(query: "goldberg cv", mode: .names))
+        let names = fast.map(\.filename)
+        XCTAssertTrue(names.contains("eli-goldberg-cv.pdf"), "Expected hyphenated local CV in results, got: \(names)")
+        XCTAssertTrue(names.contains("eli-goldberg-cv.md"), "Expected markdown CV in results, got: \(names)")
+        XCTAssertTrue(names.contains("20250201 - Goldberg CV.pdf"), "Expected 2025 CV in results, got: \(names)")
+        XCTAssertTrue(names.contains("EliGoldbergCV.pdf"), "Expected camelCase CV in results, got: \(names)")
+
+        let recentIdx = try XCTUnwrap(names.firstIndex(of: "eli-goldberg-cv.pdf"))
+        let oldBackupIdx = try XCTUnwrap(names.firstIndex(of: "2022.2.24 - Goldberg CV.docx"))
+        XCTAssertEqual(fast.first?.filename, "eli-goldberg-cv.pdf", "Most recent hyphenated CV should lead filename results; got: \(names)")
+        XCTAssertLessThan(recentIdx, oldBackupIdx, "Recent hyphenated eli-goldberg-cv.pdf must outrank old 2022 space-separated backup; got: \(names)")
+
+        let full = try await engine.search(SearchRequest(query: "goldberg cv", mode: .names))
+        let fullNames = full.map(\.filename)
+        XCTAssertEqual(Set(fullNames.prefix(2)), Set(["eli-goldberg-cv.pdf", "eli-goldberg-cv.md"]), "Recent local hyphenated CVs must lead full search results; got: \(fullNames)")
+        let fullPdfIdx = try XCTUnwrap(fullNames.firstIndex(of: "eli-goldberg-cv.pdf"))
+        let fullOldIdx = try XCTUnwrap(fullNames.firstIndex(of: "2022.2.24 - Goldberg CV.docx"))
+        XCTAssertLessThan(fullPdfIdx, fullOldIdx)
+    }
+
+    func testGoldbergCVFolderSearchMatchesHyphenUnderscoreCamelCaseAndPathAssistedFolders() async throws {
+        for rel in [
+            "goldberg-cv",
+            "Goldberg_CV",
+            "Goldberg_CV__Copy_ (1)",
+            "A05_CV_EliGoldberg",
+            "Goldberg Consulting/CVs",
+            "goldberg-cv/assets/icons"
+        ] {
+            try FileManager.default.createDirectory(at: folder.appendingPathComponent(rel), withIntermediateDirectories: true)
+        }
+
+        let engine = try await indexed()
+        let fastFolders = engine.searchFoldersFast(SearchRequest(query: "goldberg cv", mode: .names))
+        let matchedNames = fastFolders.map(\.filename)
+
+        XCTAssertTrue(matchedNames.contains("goldberg-cv"), "Expected hyphenated folder match, got: \(matchedNames)")
+        XCTAssertTrue(matchedNames.contains("Goldberg_CV"), "Expected underscored folder match, got: \(matchedNames)")
+        XCTAssertTrue(matchedNames.contains("Goldberg_CV__Copy_ (1)"), "Expected suffixed underscored folder match, got: \(matchedNames)")
+        XCTAssertTrue(matchedNames.contains("A05_CV_EliGoldberg"), "Expected camelCase folder match, got: \(matchedNames)")
+        XCTAssertTrue(matchedNames.contains("CVs"), "Expected path-assisted Goldberg Consulting/CVs match, got: \(matchedNames)")
+        XCTAssertFalse(matchedNames.contains("icons"), "Nested unrelated subfolder under goldberg-cv must not flood folder results, got: \(matchedNames)")
+
+        let goldbergCVIdx = try XCTUnwrap(matchedNames.firstIndex(of: "goldberg-cv"))
+        let cvsIdx = try XCTUnwrap(matchedNames.firstIndex(of: "CVs"))
+        XCTAssertLessThan(goldbergCVIdx, cvsIdx, "Direct full-name folder matches should rank ahead of path-assisted matches")
+
+        let actorFolders = try await engine.searchFolders(SearchRequest(query: "goldberg cv", mode: .names))
+        XCTAssertEqual(actorFolders.map(\.path), fastFolders.map(\.path))
+    }
 }
