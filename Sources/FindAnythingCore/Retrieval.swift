@@ -296,12 +296,71 @@ extension SearchEngine {
     private func semanticCandidates(_ vector: [Float], request: SearchRequest) throws -> [(HotCandidate, Double)] {
         guard try hasVectorsForCurrentModel() else { return [] }
         let (filters, args) = filter(request)
-        let ranked = try database.exactVectorCandidates("""
-            SELECT v.passage_id,p.content_id,v.vector
-            FROM (SELECT DISTINCT f.content_id FROM \(joins) WHERE f.content_id IS NOT NULL AND \(filters) AND (s.availability<>'offline' OR s.offline_content=1)) eligible
-            JOIN passages p ON p.content_id=eligible.content_id
-            JOIN vectors v ON v.passage_id=p.id WHERE v.model=?
-            """, args + [.text(encoder.modelID)], query: vector, limit: 180)
+        let targetLimit = 180
+        let hasRestrictiveFilter = request.sourceID != nil || request.category != .all || request.modifiedAfter != nil
+
+        let ranked: [(Int64, Double)]
+        let initialOverfetch = max(targetLimit * 4, 512)
+        let desiredMinimum = min(max(request.limit, 1), targetLimit)
+        if let annIDs = try vectorIndex.search(query: vector, count: initialOverfetch, database: database) {
+            if annIDs.isEmpty {
+                ranked = []
+            } else {
+                var rescored = try database.rescoreVectorCandidates(
+                    passageIDs: annIDs,
+                    modelID: encoder.modelID,
+                    filterSQL: filters,
+                    filterArgs: args,
+                    query: vector,
+                    limit: targetLimit
+                )
+                let crowdedByRepeatedPassages = rescored.count < desiredMinimum && rescored.count < annIDs.count
+                if (hasRestrictiveFilter || crowdedByRepeatedPassages),
+                   rescored.count < min(targetLimit, 24),
+                   vectorIndex.currentCount > initialOverfetch {
+                    let expandedLimit = min(vectorIndex.currentCount, 4_096)
+                    if let expandedIDs = try vectorIndex.search(query: vector, count: expandedLimit, database: database),
+                       !expandedIDs.isEmpty {
+                        rescored = try database.rescoreVectorCandidates(
+                            passageIDs: expandedIDs,
+                            modelID: encoder.modelID,
+                            filterSQL: filters,
+                            filterArgs: args,
+                            query: vector,
+                            limit: targetLimit
+                        )
+                    }
+                }
+                if rescored.count < desiredMinimum && (crowdedByRepeatedPassages || (hasRestrictiveFilter && rescored.isEmpty)) {
+                    if vectorIndex.currentCount <= 8_192 || (hasRestrictiveFilter && rescored.isEmpty) {
+                        rescored = try exactSemanticCandidates(vector, filters: filters, args: args, limit: targetLimit)
+                    } else if crowdedByRepeatedPassages,
+                              let extraIDs = try vectorIndex.filteredSearch(
+                                  query: vector,
+                                  count: initialOverfetch,
+                                  excluding: Set(annIDs),
+                                  database: database
+                              ), !extraIDs.isEmpty {
+                        let extra = try database.rescoreVectorCandidates(
+                            passageIDs: extraIDs,
+                            modelID: encoder.modelID,
+                            filterSQL: filters,
+                            filterArgs: args,
+                            query: vector,
+                            limit: targetLimit
+                        )
+                        var merged: [Int64: Double] = Dictionary(uniqueKeysWithValues: rescored)
+                        for (pid, sc) in extra where sc > (merged[pid] ?? -1) {
+                            merged[pid] = sc
+                        }
+                        rescored = Array(merged.sorted { $0.value == $1.value ? $0.key < $1.key : $0.value > $1.value }.prefix(targetLimit))
+                    }
+                }
+                ranked = rescored
+            }
+        } else {
+            ranked = try exactSemanticCandidates(vector, filters: filters, args: args, limit: targetLimit)
+        }
         guard !ranked.isEmpty else { return [] }
         // Batch hydrate all matched passage candidates in a single SQL query.
         let scoreByPassageID = Dictionary(uniqueKeysWithValues: ranked)
@@ -320,6 +379,15 @@ extension SearchEngine {
             }
         }
         return output.sorted { $0.1 == $1.1 ? $0.0.result.fileID < $1.0.result.fileID : $0.1 > $1.1 }
+    }
+
+    private func exactSemanticCandidates(_ vector: [Float], filters: String, args: [SQLValue], limit: Int) throws -> [(Int64, Double)] {
+        try database.exactVectorCandidates("""
+            SELECT v.passage_id,p.content_id,v.vector
+            FROM (SELECT DISTINCT f.content_id FROM \(joins) WHERE f.content_id IS NOT NULL AND \(filters) AND (s.availability<>'offline' OR s.offline_content=1)) eligible
+            JOIN passages p ON p.content_id=eligible.content_id
+            JOIN vectors v ON v.passage_id=p.id WHERE v.model=?
+            """, args + [.text(encoder.modelID)], query: vector, limit: limit)
     }
 
     private func filter(_ request: SearchRequest) -> (String, [SQLValue]) {

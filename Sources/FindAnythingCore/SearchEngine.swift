@@ -7,7 +7,9 @@ public actor SearchEngine {
     let usesSharedHotIndex: Bool
     let encoder: SemanticEncoder
     let embeddingWorkers: EmbeddingWorkers
+    let vectorIndex: VectorANNIndex
     var retrievalEmbedding: RetrievalEmbedding? { encoder.bgeModel }
+    func vectorSidecarURLs() -> (index: URL, meta: URL) { (vectorIndex.indexURL, vectorIndex.metaURL) }
     var activeScans = Set<String>()
     var pendingScanScopes: [String: [String]] = [:]
     var priorityScanScopes: [String: [String]] = [:]
@@ -33,6 +35,12 @@ public actor SearchEngine {
         self.encoder = encoder
         self.embeddingWorkers = embeddingWorkers
         self.database = try Database(url:databaseURL, readOnly: readOnly)
+        self.vectorIndex = VectorANNIndex(
+            databaseURL: databaseURL,
+            modelID: encoder.modelID,
+            dimension: encoder.dimension,
+            readOnly: readOnly
+        )
         if let hotIndex {
             self.hotIndex = hotIndex
             self.usesSharedHotIndex = true
@@ -194,6 +202,7 @@ public actor SearchEngine {
                 cursor = batch.last!.int("id")
             }
             try cleanOrphans()
+            vectorIndex.purge()
             hotIndex.releaseIdleConnections()
             try database.purgeDeletedText()
             try hotIndex.reloadSource(source.id, from: database)
@@ -207,6 +216,7 @@ public actor SearchEngine {
             try database.execute("DELETE FROM sources WHERE id=?",[.text(id)])
             try cleanOrphans()
         }
+        vectorIndex.purge()
         hotIndex.releaseIdleConnections()
         try database.purgeDeletedText()
         hotIndex.removeSource(id, dataVersion: try? database.dataVersion())
@@ -331,6 +341,7 @@ public actor SearchEngine {
             try database.execute("UPDATE sources SET last_error='Access denied. Cached content has been removed.' WHERE id=?",[.text(id)])
             try cleanOrphans()
         }
+        vectorIndex.purge()
         hotIndex.releaseIdleConnections()
         try database.purgeDeletedText()
         try hotIndex.reloadSource(id, from: database)

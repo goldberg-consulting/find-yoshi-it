@@ -105,4 +105,95 @@ final class DocumentSearchTests: XCTestCase {
         )
         XCTAssertEqual(fusedWithName.first?.fileID, 3)
     }
+
+    func testTokenizerASCIIFastPathHandlesPunctuationControlsSpecialsAndLongWords() {
+        var vocab = Array(repeating: "", count: 104)
+        vocab += ["hello", ",", "world", "!", "test", "##ing", "cafe", "中", "文"]
+        let tokenizer = WordPieceTokenizer(vocabulary: vocab)
+
+        // ASCII uppercase, tabs/newlines, control char, punctuation, whole-word and subword hits.
+        XCTAssertEqual(tokenizer.encode("HELLO,\tWorld!\u{0007}\nTesting"), [101, 104, 105, 106, 107, 108, 109, 102])
+        // Special tokens inside ASCII text.
+        XCTAssertEqual(tokenizer.encode("hello [SEP] world [MASK]"), [101, 104, 102, 106, 103, 102])
+        // Non-ASCII diacritics + CJK fallback path.
+        XCTAssertEqual(tokenizer.encode("Café 中文!"), [101, 110, 111, 112, 107, 102])
+        // Words > 100 chars map to [UNK] (100).
+        let huge = String(repeating: "a", count: 105)
+        XCTAssertEqual(tokenizer.encode("hello \(huge) world"), [101, 104, 100, 106, 102])
+    }
+
+    func testRerankReusesStoredVectorsAndOnlyBatchEncodesUnindexedPassages() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let folder = root.appendingPathComponent("docs")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        try Data("Quarterly forecast revenue growth.".utf8).write(to: folder.appendingPathComponent("stored.md"))
+        try Data("Unindexed memo on hiring.".utf8).write(to: folder.appendingPathComponent("uncached.md"))
+
+        let modelID = "test-rerank-stored-v1"
+        let queryVec: [Float] = [1, 0, 0, 0, 0, 0, 0, 0]
+        let storedVec: [Float] = [0.99, 0.14, 0, 0, 0, 0, 0, 0]
+        let lowVec: [Float] = [0.1, 0.99, 0, 0, 0, 0, 0, 0]
+
+        let encoder = SemanticEncoder(backend: .appleNLEmbedding, modelID: modelID, dimension: 8, modelDescription: "Test") { _, _ in nil }
+        let workers = EmbeddingWorkers(workerCount: 1, encoderFactory: {
+            SemanticEncoder(backend: .appleNLEmbedding, modelID: modelID, dimension: 8, modelDescription: "Test") { _, _ in nil }
+        })
+        let dbURL = root.appendingPathComponent("index.sqlite")
+        let engine = try SearchEngine(databaseURL: dbURL, encoder: encoder, embeddingWorkers: workers)
+        let source = try await engine.addSource(url: folder)
+        try await engine.scan(sourceID: source.id)
+
+        // Attach a stored vector ONLY for stored.md's passage; leave uncached.md unindexed.
+        let db = try Database(url: dbURL)
+        let rows = try db.rows("""
+            SELECT f.id AS fid, f.name, p.id AS pid, p.text, p.location
+            FROM files f JOIN passages p ON p.content_id=f.content_id
+            ORDER BY f.name
+            """)
+        XCTAssertEqual(rows.count, 2)
+        let storedRow = try XCTUnwrap(rows.first { $0.string("name") == "stored.md" })
+        let uncachedRow = try XCTUnwrap(rows.first { $0.string("name") == "uncached.md" })
+        try db.execute(
+            "INSERT INTO vectors(passage_id, model, vector) VALUES(?,?,?)",
+            [.integer(storedRow.int("pid")), .text(modelID), .blob(SemanticEncoder.pack(storedVec))]
+        )
+
+        let candUncached = SearchResult(
+            fileID: uncachedRow.int("fid"),
+            sourceID: source.id,
+            sourceName: source.name,
+            filename: "uncached.md",
+            path: folder.appendingPathComponent("uncached.md").path,
+            fileExtension: "md",
+            modifiedAt: Date(),
+            passages: [Passage(id: uncachedRow.int("pid"), text: uncachedRow.string("text"), location: uncachedRow.string("location"))],
+            score: 0.10
+        )
+        let candStored = SearchResult(
+            fileID: storedRow.int("fid"),
+            sourceID: source.id,
+            sourceName: source.name,
+            filename: "stored.md",
+            path: folder.appendingPathComponent("stored.md").path,
+            fileExtension: "md",
+            modifiedAt: Date(),
+            passages: [Passage(id: storedRow.int("pid"), text: storedRow.string("text"), location: storedRow.string("location"))],
+            score: 0.05
+        )
+
+        var encodedBatches: [[String]] = []
+        let reranked = try await engine.rerank([candUncached, candStored], queryVector: queryVec) { texts in
+            encodedBatches.append(texts)
+            return texts.map { _ in lowVec }
+        }
+
+        // Only uncached.md should have been passed to the encoder; stored.md reused its SQLite vector.
+        XCTAssertEqual(encodedBatches.count, 1)
+        XCTAssertEqual(encodedBatches[0].count, 1)
+        XCTAssertTrue(encodedBatches[0][0].contains("uncached.md"))
+        XCTAssertFalse(encodedBatches[0][0].contains("stored.md"))
+        XCTAssertEqual(reranked.count, 2)
+    }
 }
