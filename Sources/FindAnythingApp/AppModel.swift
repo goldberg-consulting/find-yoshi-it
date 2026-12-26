@@ -29,8 +29,12 @@ final class AppModel: ObservableObject {
     @Published var duplicateReport: DuplicateReport?
     @Published var duplicateProgress: DuplicateScanProgress?
     @Published var isScanningDuplicates = false
+    @Published var isTrashingDuplicates = false
     @Published var duplicateOptions = DuplicateScanOptions()
     @Published var duplicateError: String?
+    @Published var lastTrashResult: DuplicateTrashResult?
+    @Published var lastTrashBatch: DuplicateTrashBatch?
+    @Published var lastUndoResult: DuplicateUndoResult?
     private var duplicateScanTask: Task<Void, Never>?
     @Published var isSearching = false
     @Published var searchStatus: String?
@@ -704,6 +708,79 @@ final class AppModel: ObservableObject {
         duplicateScanTask = nil
         isScanningDuplicates = false
         duplicateProgress = nil
+    }
+
+    func trashSelectedDuplicates(_ selections: [DuplicateTrashSelection]) async -> DuplicateTrashResult? {
+        guard let engine, let report = duplicateReport, !isTrashingDuplicates, !selections.isEmpty else { return nil }
+        isTrashingDuplicates = true
+        duplicateError = nil
+        lastUndoResult = nil
+        defer { isTrashingDuplicates = false }
+
+        do {
+            let (result, updatedReport) = try await engine.trashDuplicates(selections: selections, in: report)
+            duplicateReport = updatedReport
+            lastTrashResult = result
+            if let batch = result.batch, !batch.items.isEmpty {
+                lastTrashBatch = batch
+            }
+            if result.trashedCount > 0 {
+                await refresh()
+                scheduleSearch(immediate: true)
+            }
+            return result
+        } catch is CancellationError {
+            return nil
+        } catch {
+            duplicateError = error.localizedDescription
+            return nil
+        }
+    }
+
+    func undoLastDuplicateTrash() async {
+        guard let engine, let batch = lastTrashBatch, !isTrashingDuplicates else { return }
+        isTrashingDuplicates = true
+        duplicateError = nil
+        defer { isTrashingDuplicates = false }
+
+        do {
+            let undoResult = try await engine.undoDuplicateTrash(batch)
+            lastUndoResult = undoResult
+            lastTrashResult = nil
+            if undoResult.failed.isEmpty {
+                lastTrashBatch = nil
+            } else {
+                let remaining = batch.items.filter { item in
+                    undoResult.failed.contains(where: { $0.originalURL == item.originalURL })
+                }
+                lastTrashBatch = remaining.isEmpty
+                    ? nil
+                    : DuplicateTrashBatch(
+                        id: batch.id,
+                        createdAt: batch.createdAt,
+                        items: remaining,
+                        reclaimedLocalBytes: remaining.reduce(Int64(0)) { $0 + $1.allocatedLocalBytes }
+                    )
+            }
+            if !undoResult.restored.isEmpty {
+                var refreshOptions = duplicateReport?.options ?? duplicateOptions
+                refreshOptions.includeUnfingerprintedFiles = false
+                if let refreshed = try? await engine.inspectDuplicates(options: refreshOptions) {
+                    duplicateReport = refreshed
+                }
+                await refresh()
+                scheduleSearch(immediate: true)
+            }
+        } catch is CancellationError {
+            return
+        } catch {
+            duplicateError = error.localizedDescription
+        }
+    }
+
+    func dismissDuplicateActionBanner() {
+        lastTrashResult = nil
+        lastUndoResult = nil
     }
 
     func revealPath(_ path: String) {

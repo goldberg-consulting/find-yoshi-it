@@ -472,6 +472,203 @@ public actor SearchEngine {
         return output.report
     }
 
+    /// Safely moves selected redundant duplicates to macOS Trash (never permanent deletion),
+    /// removes trashed paths from Trove's index across all overlapping sources, and returns
+    /// both the trash result (including an Undo batch) and an immediately refreshed `DuplicateReport`.
+    public func trashDuplicates(
+        selections: [DuplicateTrashSelection],
+        in report: DuplicateReport
+    ) async throws -> (result: DuplicateTrashResult, updatedReport: DuplicateReport) {
+        try await trashDuplicates(selections: selections, in: report, fileSystem: .live)
+    }
+
+    func trashDuplicates(
+        selections: [DuplicateTrashSelection],
+        in report: DuplicateReport,
+        fileSystem: DuplicateTrashFileSystem
+    ) async throws -> (result: DuplicateTrashResult, updatedReport: DuplicateReport) {
+        let groups = report.groups
+        let result = try await Task.detached(priority: .userInitiated) {
+            try await DuplicateTrashEngine.trashDuplicates(
+                selections: selections,
+                in: groups,
+                fileSystem: fileSystem
+            )
+        }.value
+
+        guard let batch = result.batch, !batch.items.isEmpty else {
+            return (result, report)
+        }
+
+        let trashedPaths = Set(batch.items.map { $0.originalURL.standardizedFileURL.path })
+        try removeIndexedPaths(trashedPaths)
+
+        let updatedReport = await Task.detached(priority: .userInitiated) {
+            DuplicateInspector.reportByRemovingTrashedPaths(trashedPaths, from: report)
+        }.value
+
+        return (result, updatedReport)
+    }
+
+    /// Restores files from a previous `DuplicateTrashBatch` (only where the original path is unoccupied)
+    /// and immediately re-registers restored files in Trove's index across matching sources.
+    public func undoDuplicateTrash(_ batch: DuplicateTrashBatch) async throws -> DuplicateUndoResult {
+        try await undoDuplicateTrash(batch, fileSystem: .live)
+    }
+
+    func undoDuplicateTrash(
+        _ batch: DuplicateTrashBatch,
+        fileSystem: DuplicateTrashFileSystem
+    ) async throws -> DuplicateUndoResult {
+        let result = try await Task.detached(priority: .userInitiated) {
+            try await DuplicateTrashEngine.undoTrashBatch(batch, fileSystem: fileSystem)
+        }.value
+
+        if !result.restored.isEmpty {
+            try restoreIndexedRecords(result.restored)
+        }
+
+        return result
+    }
+
+    private func removeIndexedPaths(_ canonicalPaths: Set<String>) throws {
+        guard !canonicalPaths.isEmpty else { return }
+        let allSources = try sources(includeCounts: false)
+        var touchedSourceIDs = Set<String>()
+        var contentCountBefore: Int64 = 0
+        var contentCountAfter: Int64 = 0
+
+        try database.transaction {
+            contentCountBefore = try database.rows("SELECT COUNT(*) AS cnt FROM contents").first?.int("cnt") ?? 0
+            for path in canonicalPaths {
+                for source in allSources {
+                    guard let relative = Self.relativePath(of: path, inside: source.path) else { continue }
+                    let matching = try database.rows(
+                        "SELECT id FROM files WHERE source_id=? AND relative_path=?",
+                        [.text(source.id), .text(relative)]
+                    )
+                    if !matching.isEmpty {
+                        try database.execute(
+                            "DELETE FROM files WHERE source_id=? AND relative_path=?",
+                            [.text(source.id), .text(relative)]
+                        )
+                        touchedSourceIDs.insert(source.id)
+                    }
+                }
+            }
+            if !touchedSourceIDs.isEmpty {
+                try cleanOrphans()
+            }
+            contentCountAfter = try database.rows("SELECT COUNT(*) AS cnt FROM contents").first?.int("cnt") ?? 0
+        }
+
+        if !touchedSourceIDs.isEmpty {
+            if contentCountAfter < contentCountBefore {
+                vectorIndex.purge()
+                try database.purgeDeletedText()
+            }
+            hotIndex.releaseIdleConnections()
+            for sourceID in touchedSourceIDs {
+                try hotIndex.reloadSource(sourceID, from: database)
+            }
+        }
+    }
+
+    private func restoreIndexedRecords(_ records: [TrashedDuplicateRecord]) throws {
+        guard !records.isEmpty else { return }
+        let allSources = try sources(includeCounts: false)
+        var touchedSourceIDs = Set<String>()
+        let now = Date().timeIntervalSince1970
+
+        try database.transaction {
+            for record in records {
+                guard let stamp = try? FileStamp.read(record.originalURL) else { continue }
+                let canonicalPath = record.originalURL.standardizedFileURL.path
+                let name = record.originalURL.lastPathComponent
+                let ext = record.originalURL.pathExtension.lowercased()
+                let isDocument = SearchPresentation.isDocument(extension: ext)
+                let mtime = stamp.modified.timeIntervalSince1970
+                let ctime = stamp.changed.timeIntervalSince1970
+                let cachedContent = try database.rows(
+                    "SELECT id, status, detail FROM contents WHERE fingerprint=? LIMIT 1",
+                    [.text(record.sha256)]
+                ).first
+
+                for source in allSources {
+                    guard let relative = Self.relativePath(of: canonicalPath, inside: source.path) else { continue }
+                    if LocalFiles.excluded(relative, patterns: source.exclusions) { continue }
+                    let supported = !SearchPresentation.isDependencyPath(relative)
+                        && (DocumentExtractor.supportedExtensions.contains(ext)
+                            || ["readme", "license", "makefile", "dockerfile", "gemfile", ".gitignore"].contains(name.lowercased()))
+                    let status: String
+                    let detail: String?
+                    let contentID: SQLValue
+                    let indexedAt: SQLValue
+                    let indexedMtime: SQLValue
+                    if let cachedContent {
+                        status = cachedContent.string("status")
+                        detail = cachedContent.optionalString("detail")
+                        contentID = .integer(cachedContent.int("id"))
+                        indexedAt = .real(now)
+                        indexedMtime = .real(mtime)
+                    } else {
+                        status = supported ? "queued" : "unsupported"
+                        detail = supported ? nil : "Content unsupported; filename and metadata are searchable."
+                        contentID = .null
+                        indexedAt = .null
+                        indexedMtime = .null
+                    }
+                    let generation = try database.rows("SELECT scan_generation FROM sources WHERE id=?", [.text(source.id)])
+                        .first?.optionalString("scan_generation") ?? UUID().uuidString
+
+                    try database.execute("""
+                        INSERT INTO files(source_id,relative_path,name,ext,is_document,size,mtime,ctime,generation,status,detail,content_id,fingerprint,indexed_at,indexed_mtime)
+                        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                        ON CONFLICT(source_id,relative_path) DO UPDATE SET
+                            name=excluded.name,
+                            ext=excluded.ext,
+                            is_document=excluded.is_document,
+                            size=excluded.size,
+                            mtime=excluded.mtime,
+                            ctime=excluded.ctime,
+                            generation=excluded.generation,
+                            status=excluded.status,
+                            detail=excluded.detail,
+                            content_id=excluded.content_id,
+                            fingerprint=excluded.fingerprint,
+                            indexed_at=excluded.indexed_at,
+                            indexed_mtime=excluded.indexed_mtime
+                        """, [
+                            .text(source.id), .text(relative), .text(name), .text(ext), .integer(isDocument ? 1 : 0),
+                            .integer(stamp.size), .real(mtime), .real(ctime), .text(generation), .text(status),
+                            detail.map(SQLValue.text) ?? .null, contentID, .text(record.sha256), indexedAt, indexedMtime
+                        ])
+                    touchedSourceIDs.insert(source.id)
+                }
+            }
+        }
+
+        if !touchedSourceIDs.isEmpty {
+            hotIndex.releaseIdleConnections()
+            for sourceID in touchedSourceIDs {
+                try hotIndex.reloadSource(sourceID, from: database)
+            }
+        }
+    }
+
+    private static func relativePath(of canonicalPath: String, inside rootPath: String) -> String? {
+        let normalizedRoot = URL(fileURLWithPath: rootPath).standardizedFileURL.path
+        let normalizedPath = URL(fileURLWithPath: canonicalPath).standardizedFileURL.path
+        if normalizedRoot == "/" {
+            let trimmed = normalizedPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        let prefix = normalizedRoot.hasSuffix("/") ? normalizedRoot : normalizedRoot + "/"
+        guard normalizedPath.hasPrefix(prefix) else { return nil }
+        let relative = String(normalizedPath.dropFirst(prefix.count))
+        return relative.isEmpty ? nil : relative
+    }
+
     private static func duplicateCatalogRow(_ row: SQLRow) -> DuplicateCatalogRow {
         DuplicateCatalogRow(
             fileID: row.int("id"),
